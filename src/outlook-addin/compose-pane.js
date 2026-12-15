@@ -9,10 +9,17 @@
     return globalThis.canaryOutlookApplyCompose
   }
   const MAX_ATTACH = 25
-  const ADDIN_UI_VERSION = '1.0.11.0'
-  const DRAFT_KEY = 'canary_outlook_compose_draft'
-  const ATTACH_STORAGE_PREFIX = 'canary_outlook_attach_'
+  const ADDIN_UI_VERSION = '1.0.38.0'
+  function automaticFilingAvailable(){
+    if(new URLSearchParams(window.location.search).get('sendEvents')==='unavailable')return false
+    try{return !!Office.context.requirements.isSetSupported('Mailbox','1.12')}catch(_){return false}
+  }
+  function filingStatus(label){return automaticFilingAvailable()?'On send: file to '+label+'.':'File the sent message to '+label+' from Sent Items. Automatic filing is unavailable in this mode.'}
 
+  let draftContext=null, paneGeneration=0, selectionGeneration=0, loadingCase=false, applying=false, contextBlocked=false, verifyingFocus=false
+  function currentContext(){if(!draftContext)throw new Error('Wait for this draft to finish loading.');return draftContext}
+
+  let activeOperation=null, recovering=false
   let allCases = []
   let selectedCase = null
   let caseFiles = []
@@ -125,7 +132,7 @@
       btn.setAttribute('role', 'option')
       btn.textContent = sh().matterLabel(c)
       btn.onclick = function () {
-        void selectCase(c)
+        void selectCase(c).catch(stateError)
       }
       box.appendChild(btn)
     }
@@ -140,15 +147,18 @@
   }
 
   function setRecipientPick(pick) {
+    if(rejectEdit())return
     recipientPick = pick
+    void currentRecipients()
+    if(draftContext) void saveComposeDraft().then(updateOperationUi).catch(stateError)
     const el = $('recipient-selected')
     if (!el) return
     if (pick.kind === 'none') {
-      el.textContent = 'Recipient: none (fill To yourself)'
+      el.textContent = 'Merge contact: none (fill To yourself)'
     } else if (pick.kind === 'all_clients') {
-      el.textContent = 'Recipient: all clients (merge fields only)'
+      el.textContent = 'Merge contact: all clients (merge fields only)'
     } else {
-      el.textContent = 'Recipient: ' + (pick.label || pick.kind)
+      el.textContent = 'Merge contact: ' + (pick.label || pick.kind)
     }
     const box = $('recipient-pick')
     if (box) {
@@ -269,76 +279,78 @@
     summary.textContent = text
   }
 
-  function saveComposeDraft() {
-    try {
-      sessionStorage.setItem(
-        DRAFT_KEY,
-        JSON.stringify({
-          caseId: selectedCase && selectedCase.id != null ? String(selectedCase.id) : '',
-          attachIds: selectedAttachIds.slice(),
-          recipientPick: recipientPick,
-          folder: $('folder') ? $('folder').value : '',
-          precedent: $('precedent') ? $('precedent').value : '',
-          matterMode: $('matter-mode') ? $('matter-mode').value : 'pick',
-        }),
-      )
-    } catch (_) {}
+  function stateError(e){showStatus('ok','',false);showStatus('msg',e.canaryUserMessage||'This action could not finish. Review the current message and reopen Canary if necessary.',true);return;
+showStatus('msg',e.message||'Draft state unavailable. Reopen Canary.',true)}
+  function recoveryNeeded(){const c=draftContext;return c&&(['in_progress','review'].includes(c.get().operationStatus)||['in_progress','review'].includes((CanaryApplyOperation.read(c)||{}).status))}
+  function rejectEdit(){if(!contextBlocked&&!activeOperation&&!recovering&&!recoveryNeeded())return false;if(activeOperation){const v=activeOperation.snapshot.values;$('matter-mode').value=v.matterMode;$('folder').value=v.folder;$('precedent').value=v.precedent}return true}
+  function updateOperationUi(){
+    const busy=contextBlocked||!!activeOperation||recovering, review=!activeOperation&&!!recoveryNeeded()
+    $('panel-post-auth').setAttribute('aria-busy',String(busy))
+    document.querySelectorAll('#panel-post-auth input,#panel-post-auth select,#panel-post-auth button').forEach(el=>{if(el.id!=='btn-logout')el.disabled=busy||review})
+    const ctx=draftContext,j=ctx?CanaryApplyOperation.read(ctx):null
+    $('apply-recovery').hidden=!review
+    $('recover-file').hidden=!automaticFilingAvailable()
+    if(review){$('recovery-description').textContent=CanaryApplyOperation.describe(j);$('recover-file').disabled=busy||!j||j.unowned||!allCases.some(c=>String(c.id)===String(j.caseId));$('recover-none').disabled=busy}
+    const linked=ctx&&ctx.get().appliedCase, found=allCases.find(c=>String(c.id)===String(linked))
+    $('filing-destination').textContent=contextBlocked?'This editor is stale. Close it without saving stale content, then reopen the saved draft.':activeOperation?'Applying choices to this draft. Wait for completion before sending.':review?'Apply needs review. Review this draft and choose a recovery option before sending.':!automaticFilingAvailable()?'Automatic filing is unavailable here. After sending, open the message in Sent Items and choose File to Case.':linked?filingStatus(found?sh().matterLabel(found):'the applied matter'):'On send: no Canary filing association.'
+    const same=alreadyApplied(ctx,j,values())
+    $('btn-apply').disabled=busy||review||same||!ctx||loadingCase||($('matter-mode').value!=='none'&&!selectedCase)
   }
-
-  function readAttachIdsFromStorage(caseId) {
-    if (!caseId) return []
-    try {
-      const raw = sessionStorage.getItem(ATTACH_STORAGE_PREFIX + caseId)
-      if (!raw) return []
-      const parsed = JSON.parse(raw)
-      return Array.isArray(parsed) ? parsed.map(String) : []
-    } catch (_) {
-      return []
-    }
+  async function clearAssociation(ctx){
+    await ctx.assertCurrent();await ctx.server('none');const subject=await CanaryDraftState.call(ctx.item.subject,'getAsync');await ctx.assertCurrent();const parsed=applyApi().parseSubjectCaseToken(subject)
+    if(parsed.caseId)await CanaryDraftState.call(ctx.item.subject,'setAsync',[parsed.cleanSubject])
+    await ctx.operation('complete','');await ctx.saveContent();await ctx.save({caseId:'',attachIds:[],recipientPick:{kind:'none'},folder:'',precedent:'',matterMode:'none'});await sh().mirrorAuthToEventRuntimeAsync(sh().getToken())
   }
-
-  async function restoreComposeDraft() {
-    let draft = null
-    try {
-      const raw = sessionStorage.getItem(DRAFT_KEY)
-      if (raw) draft = JSON.parse(raw)
-    } catch (_) {
-      return
-    }
-    if (!draft || !draft.caseId || !allCases.length) return
-    const c = allCases.find(function (x) {
-      return String(x.id) === String(draft.caseId)
-    })
-    if (!c) return
-    if ($('matter-mode')) $('matter-mode').value = draft.matterMode || 'pick'
-    await selectCase(c, { keepAttachIds: true })
-    const fromPicker = readAttachIdsFromStorage(String(c.id))
-    if (fromPicker.length) selectedAttachIds = fromPicker
-    else if (Array.isArray(draft.attachIds)) selectedAttachIds = draft.attachIds.map(String)
-    if (draft.recipientPick && !isReplyCompose) recipientPick = draft.recipientPick
-    if ($('folder') && draft.folder != null) $('folder').value = draft.folder
-    if ($('precedent') && draft.precedent != null) $('precedent').value = draft.precedent
-    setRecipientPick(recipientPick)
-    updateAttachSummary()
-    saveComposeDraft()
+  async function recoverApply(file){
+    if(contextBlocked||activeOperation||recovering||!draftContext)return
+    if(file&&!automaticFilingAvailable())return
+    const ctx=draftContext,j=CanaryApplyOperation.read(ctx);recovering=true;updateOperationUi()
+    try{await ctx.assertCurrent();await CanaryApplyOperation.recover(ctx,file&&j?j.caseId:'');await ctx.assertCurrent();if(file){if(!j||j.unowned||!allCases.some(c=>String(c.id)===String(j.caseId)))throw new Error('Matter unavailable');const subject=await CanaryDraftState.call(ctx.item.subject,'getAsync'),parsed=applyApi().parseSubjectCaseToken(subject);await ctx.assertCurrent();if(parsed.caseId)await CanaryDraftState.call(ctx.item.subject,'setAsync',[parsed.cleanSubject]);await ctx.operation('complete',j.caseId);await ctx.saveContent();await sh().mirrorAuthToEventRuntimeAsync(sh().getToken())}else await clearAssociation(ctx)
+      CanaryApplyOperation.clear(ctx);selectedAttachIds=[];recipientPick={kind:'none'};$('precedent').value='';await saveComposeDraft();updateAttachSummary();showStatus('msg','',false);showStatus('ok','Existing Outlook content kept. No merge or attachment was added. Review the filing destination before sending.',false)
+    }catch(e){stateError(e)}finally{recovering=false;if(ctx===draftContext){updateMatterPickVisibility();updateOperationUi()}}
   }
-
-  function openAttachPicker() {
-    if (!selectedCase || !selectedCase.id) {
-      showStatus('msg', 'Select a matter first.', true)
-      return
-    }
-    saveComposeDraft()
-    const caseId = String(selectedCase.id)
-    const q =
-      'caseId=' +
-      encodeURIComponent(caseId) +
-      '&selected=' +
-      encodeURIComponent(selectedAttachIds.join(','))
-    window.location.href = './attach-picker.html?' + q
+  function alreadyApplied(ctx,j,form){
+    const confirmed=ctx&&ctx.serverState();return !!((j&&j.status==='complete'&&JSON.stringify(j.choices)===JSON.stringify(form))||(confirmed&&confirmed.status==='complete'&&confirmed.choices&&confirmed.choices.filingMode==='manual'&&JSON.stringify(confirmed.choices)===JSON.stringify(form)))
   }
-
+  function values(){const form={caseId:selectedCase?String(selectedCase.id):'',attachIds:selectedAttachIds.slice(),
+    recipientPick:{kind:recipientPick.kind,matterId:recipientPick.matterId||''},folder:$('folder').value,
+    precedent:$('precedent').value,matterMode:$('matter-mode').value};if(!automaticFilingAvailable())form.filingMode='manual';return form}
+  async function saveComposeDraft(){if(!draftContext)return;await draftContext.save(values())}
+  async function restoreComposeDraft(){
+    const ctx=currentContext(), r=ctx.get(), d=r.values
+    if(d&&d.matterMode==='none'){$('matter-mode').value='none';return}
+    if(!d || !d.caseId)return
+    const c=allCases.find(x=>String(x.id)===d.caseId);if(!c)return
+    await selectCase(c,{restoring:true});await ctx.assertCurrent()
+    selectedAttachIds=(d.attachIds||[]).filter(id=>caseFiles.some(f=>String(f.id)===id))
+    const pick=d.recipientPick||{kind:'none'}
+    const contact=caseContacts.find(x=>String(x.id)===pick.matterId)
+    recipientPick=contact?{kind:'matter',matterId:String(contact.id),label:contactLabel(contact)}:pick.kind==='all_clients'?{kind:'all_clients'}:{kind:'none'}
+    if(isReplyCompose)recipientPick={kind:'none'}
+    $('folder').value=d.folder||'';$('precedent').value=d.precedent||''
+    setRecipientPick(recipientPick);updateAttachSummary();await saveComposeDraft()
+    if(r.picker&&r.picker.returned){const scroll=r.picker.scroll||0;await ctx.consumePicker();requestAnimationFrame(()=>{window.scrollTo(0,scroll);$('btn-attach-from-file').focus({preventScroll:true});$('attach-selected-summary').scrollIntoView({block:'nearest'})})}
+  }
+  async function openAttachPicker(){
+    if(rejectEdit())return
+    try{
+      const ctx=currentContext();await ctx.assertCurrent()
+      if(!selectedCase)throw new Error('Select a matter first.')
+      await saveComposeDraft();const r=await ctx.picker(window.scrollY)
+      window.location.href='./attach-picker.html?v=1.0.38.0&draft='+encodeURIComponent(ctx.nonce)+'&ticket='+encodeURIComponent(r.picker.ticket)+(automaticFilingAvailable()?'':'&sendEvents=unavailable')
+    }catch(e){stateError(e)}
+  }
+  async function currentRecipients(){
+    const ctx=draftContext;if(!ctx)return
+    try{await ctx.assertCurrent();const v=await Promise.all(['to','cc'].map(k=>CanaryDraftState.call(ctx.item[k],'getAsync')));if(ctx!==draftContext)return
+      const list=v.map(a=>(a||[]).map(x=>x.emailAddress).join(', '))
+      $('actual-recipients').textContent='Current Outlook To: '+(list[0]||'(none)')+'; Cc: '+(list[1]||'(none)')
+      const contact=caseContacts.find(x=>String(x.id)===recipientPick.matterId)
+      $('recipient-mismatch').textContent=contact&&contact.email&&!v[0].some(x=>x.emailAddress.toLowerCase()===contact.email.toLowerCase())?'The merge contact differs from Outlook’s current To recipients. Review the merged wording; sending uses the current Outlook recipients.':''
+    }catch(_){if(ctx===draftContext)$('actual-recipients').textContent='Current recipients unavailable. Check the To/Cc fields in Outlook.'}
+  }
   function updateMatterPickVisibility() {
+    if(activeOperation||recovering||recoveryNeeded()){updateOperationUi();return}
     const mode = ($('matter-mode') && $('matter-mode').value) || 'pick'
     const pick = $('matter-pick')
     const fields = $('matter-fields')
@@ -346,14 +358,14 @@
     if (mode === 'none') {
       if (pick) pick.hidden = true
       if (fields) fields.hidden = true
-      if (applyBtn) applyBtn.disabled = false
+      if (applyBtn) applyBtn.disabled = !draftContext || applying
       setCaseSelection('', '')
       selectedCase = null
       return
     }
     if (pick) pick.hidden = false
     if (fields) fields.hidden = !selectedCase
-    if (applyBtn) applyBtn.disabled = !selectedCase
+    if (applyBtn) applyBtn.disabled = !draftContext || !selectedCase || loadingCase || applying
   }
 
   function updateComposeKindUi() {
@@ -376,45 +388,23 @@
     }
   }
 
-  async function selectCase(c, opts) {
-    const keepAttach = !!(opts && opts.keepAttachIds)
-    selectedCase = c
-    if (!keepAttach) {
-      selectedAttachIds = []
-      try {
-        sessionStorage.removeItem(ATTACH_STORAGE_PREFIX + String(c.id))
-      } catch (_) {}
-    }
-    if (!isReplyCompose) recipientPick = { kind: 'none' }
-    if ($('matter-mode')) $('matter-mode').value = 'pick'
-    setCaseSelection(String(c.id), sh().matterLabel(c))
-    updateMatterPickVisibility()
-    const token = sh().getToken()
-    if (!token) return
-    try {
-      caseFiles = await apiGet(token, '/cases/' + encodeURIComponent(c.id) + '/files')
-      caseContacts = await apiGet(token, '/cases/' + encodeURIComponent(c.id) + '/contacts')
-      if (c.matter_sub_type_id) {
-        precedents = await apiGet(
-          token,
-          '/precedents?kind=email&matter_sub_type_id=' + encodeURIComponent(c.matter_sub_type_id),
-        )
-      } else {
-        precedents = await apiGet(token, '/precedents?kind=email')
-      }
-      fillFolderSelect()
-      fillPrecedentSelect()
-      renderRecipientPick()
-      updateAttachSummary()
-      if (!isReplyCompose) setRecipientPick({ kind: 'none' })
-      else setRecipientPick(recipientPick)
-      saveComposeDraft()
-    } catch (e) {
-      showStatus('msg', e && e.message ? String(e.message) : 'Could not load matter.', true)
-    }
-    renderCaseResults()
+  async function selectCase(c, opts){
+    if(rejectEdit())return
+    const ctx=currentContext(), generation=++selectionGeneration;loadingCase=true
+    selectedCase=c;selectedAttachIds=[];recipientPick={kind:'none'};caseFiles=[];caseContacts=[];precedents=[]
+    $('folder').value='';$('precedent').value='';setCaseSelection(String(c.id),sh().matterLabel(c));updateMatterPickVisibility();updateAttachSummary()
+    try{
+      await ctx.assertCurrent()
+      if(!(opts&&opts.restoring)){await saveComposeDraft()}
+      const token=sh().getToken(), id=encodeURIComponent(c.id)
+      const data=await Promise.all([apiGet(token,'/cases/'+id+'/files'),apiGet(token,'/cases/'+id+'/contacts'),apiGet(token,'/precedents?kind=email'+(c.matter_sub_type_id?'&matter_sub_type_id='+encodeURIComponent(c.matter_sub_type_id):''))])
+      await ctx.assertCurrent();if(ctx!==draftContext||generation!==selectionGeneration)return
+      caseFiles=data[0];caseContacts=data[1];precedents=data[2]
+      fillFolderSelect();fillPrecedentSelect();renderRecipientPick();updateAttachSummary()
+      if(!(opts&&opts.restoring))await saveComposeDraft()
+    }catch(e){if(ctx===draftContext&&generation===selectionGeneration){selectedCase=null;stateError(e)}}
+    finally{if(ctx===draftContext&&generation===selectionGeneration){loadingCase=false;updateMatterPickVisibility();renderCaseResults();void currentRecipients()}}
   }
-
   function readFormPayload() {
     const folderEl = $('folder')
     const precEl = $('precedent')
@@ -439,143 +429,67 @@
     }
   }
 
-  async function syncPendingSend(token, caseId) {
-    if (!caseId) {
-      await sh().clearPendingSendAsync(token)
-      return
-    }
-    const res = await fetch(sh().apiRoot() + '/mail-plugin/pending-send', {
-      method: 'PUT',
-      headers: sh().jsonAuthHeaders(token),
-      body: JSON.stringify({ case_id: caseId, source_file_id: null, ttl_seconds: 86400 }),
-    })
-    const body = await res.json().catch(function () {
-      return null
-    })
-    if (!res.ok) {
-      const detail = body && body.detail
-      throw new Error(typeof detail === 'string' ? detail : 'Could not set pending send matter.')
-    }
-    await sh().persistPendingSendAsync(caseId, 86400)
+  async function syncPendingSend(token,caseId){
+    await currentContext().bind(caseId||'')
     await sh().mirrorAuthToEventRuntimeAsync(token)
   }
 
-  async function applyToMessage() {
-    showStatus('msg', '', true)
-    showStatus('ok', '', false)
-    const token = sh().getToken()
-    if (!token) {
-      showStatus('msg', 'Sign in first.', true)
-      return
-    }
-    const mode = ($('matter-mode') && $('matter-mode').value) || 'pick'
-    if (mode === 'none') {
-      await syncPendingSend(token, null)
-      const item = Office.context.mailbox.item
-      if (item) await sh().persistCaseOnItemAsync(item, null).catch(function () {})
-      showStatus('ok', 'Matter set to none — sent mail will not be filed.', false)
-      return
-    }
-    if (!selectedCase || !selectedCase.id) {
-      showStatus('msg', 'Select a matter first.', true)
-      return
-    }
-    const item = Office.context.mailbox.item
-    if (!item) {
-      showStatus('msg', 'Open a compose message first.', true)
-      return
-    }
-    const applyBtn = $('btn-apply')
-    if (applyBtn) applyBtn.disabled = true
-    try {
-      const body = readFormPayload()
-      const res = await fetch(
-        sh().apiRoot() + '/mail-plugin/cases/' + encodeURIComponent(String(selectedCase.id)) + '/compose-bundle',
-        { method: 'POST', headers: sh().jsonAuthHeaders(token), body: JSON.stringify(body) },
-      )
-      const bundle = await res.json().catch(function () {
-        return null
-      })
-      if (!res.ok) {
-        const detail = bundle && bundle.detail
-        throw new Error(typeof detail === 'string' ? detail : 'Compose bundle failed')
-      }
-      if (body.precedent_id) {
-        let matterDesc =
-          selectedCase.matter_description != null ? String(selectedCase.matter_description).trim() : ''
-        if (!matterDesc) {
-          const label = sh().matterLabel(selectedCase)
-          const parts = label.split(' — ')
-          if (parts.length > 1) matterDesc = parts[parts.length - 1].trim()
-        }
-        if (matterDesc) {
-          bundle.subject = matterDesc
-          bundle.matter_description = matterDesc
-          bundle.precedent_id = body.precedent_id
-        }
-      }
-      const added = await applyApi().applyComposeBundle(bundle, { skipTo: isReplyCompose })
-      await syncPendingSend(token, String(selectedCase.id))
-      await sh().persistCaseOnItemAsync(item, String(selectedCase.id))
-      const tagged = applyApi().applyCanaryCategoryAsync
-        ? await applyApi().applyCanaryCategoryAsync(item)
-        : false
-      let okMsg = 'Applied merge to this message.'
-      if (added) okMsg += ' Attached ' + added + ' file(s).'
-      okMsg += ' When you send, this message will file to matter '
-      okMsg +=
-        selectedCase.case_number != null ? String(selectedCase.case_number) : sh().matterLabel(selectedCase)
-      okMsg += tagged ? ' and receive the Canary category.' : '.'
-      showStatus('ok', okMsg, false)
-      if (globalThis.canaryProcessSendUploadQueue) {
-        void globalThis.canaryProcessSendUploadQueue()
-      }
-    } catch (e) {
-      showStatus('msg', (e && e.message ? String(e.message) : 'Apply failed') + ' [' + ADDIN_UI_VERSION + ']', true)
-    } finally {
-      if (applyBtn) applyBtn.disabled = false
-      updateMatterPickVisibility()
-    }
+  async function applyToMessage(){
+    // Lock before the first await. The immutable snapshot owns every later read.
+    if(contextBlocked||activeOperation||recovering||recoveryNeeded()||loadingCase)return
+    const ctx=draftContext,token=sh().getToken();if(!ctx||!token)return
+    const chosen=selectedCase?JSON.parse(JSON.stringify(selectedCase)):null,form=JSON.parse(JSON.stringify(values())),payload=JSON.parse(JSON.stringify(readFormPayload()))
+    if(form.matterMode==='none'){recovering=true;updateOperationUi();try{await clearAssociation(ctx);showStatus('msg','',false);showStatus('ok','No Canary filing on send. Existing Outlook content is unchanged.',false)}catch(e){stateError(e)}finally{recovering=false;$('matter-mode').value='none';selectedCase=null;selectedAttachIds=[];recipientPick={kind:'none'};$('precedent').value='';updateMatterPickVisibility();updateOperationUi()}return}
+    if(!chosen)return
+    const previous=CanaryApplyOperation.read(ctx);if(previous&&['in_progress','review'].includes(previous.status)){showStatus('msg','Another Apply is running or needs review. Reopen Canary in the original draft.',true);return}if(alreadyApplied(ctx,previous,form))return
+    const snapshot=CanaryApplyOperation.freeze({case:chosen,filingCaseId:automaticFilingAvailable()?String(chosen.id):'',caseLabel:sh().matterLabel(chosen),values:form,payload:payload,skipTo:isReplyCompose,user:ctx.owner,mailbox:String(Office.context.mailbox.userProfile.emailAddress||'')})
+    const op=CanaryApplyOperation.begin(ctx,snapshot,()=>ctx===draftContext&&token===sh().getToken());activeOperation=op;applying=true;updateOperationUi();showStatus('msg','',false);showStatus('ok','Applying choices to this draft…',false)
+    try{
+      await op.start();const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),30000);let response
+      try{response=await fetch(sh().apiRoot()+'/mail-plugin/cases/'+encodeURIComponent(chosen.id)+'/compose-bundle',{method:'POST',headers:sh().jsonAuthHeaders(token),body:JSON.stringify(snapshot.payload),signal:controller.signal})}finally{clearTimeout(timer)}
+      const bundle=await response.json();if(!response.ok||!bundle)throw new Error('The selected content could not be prepared.')
+      await op.guard()
+      if(snapshot.payload.precedent_id&&chosen.matter_description){bundle.subject=String(chosen.matter_description);bundle.matter_description=String(chosen.matter_description);bundle.precedent_id=snapshot.payload.precedent_id}
+      const count=await applyApi().applyComposeBundle(bundle,{item:ctx.item,skipTo:snapshot.skipTo,operation:op})
+      await op.complete();await sh().mirrorAuthToEventRuntimeAsync(token)
+      showStatus('ok','Apply completed. '+count+' attachment(s) added. '+filingStatus(snapshot.caseLabel),false);await currentRecipients()
+    }catch(e){await op.fail();if(ctx===draftContext){showStatus('ok','',false);showStatus('msg',e.canaryUserMessage||('Apply did not complete. '+op.description()),true)}}
+    finally{await op.finish();if(activeOperation===op)activeOperation=null;applying=!!activeOperation;if(ctx===draftContext){updateMatterPickVisibility();updateOperationUi();($('msg').textContent?$('msg'):$('ok')).scrollIntoView({block:'nearest'})}}
   }
 
-  async function refreshAuthAndCases() {
-    const token = sh().getToken()
-    allCases = []
-    selectedCase = null
-    selectedAttachIds = []
-    setCaseSelection('', '')
-    updateMatterPickVisibility()
-    if ($('case-search')) {
-      $('case-search').value = ''
-      $('case-search').disabled = !token
-    }
-    renderCaseResults()
+  async function verifyFocusedDraft(){
+    if(verifyingFocus||contextBlocked||activeOperation||recovering||!draftContext)return
+    const ctx=draftContext;verifyingFocus=true
+    try{const result=await ctx.refresh();if(ctx!==draftContext)return;if(result.changed){contextBlocked=true;showStatus('ok','',false);showStatus('msg','Another editor changed this saved draft. No Outlook content or custom properties were saved by this refresh. Close this editor without saving stale content and reopen the latest draft. Avoid opening one draft in two editors.',true);updateOperationUi()}}
+    catch(e){if(ctx===draftContext){contextBlocked=true;stateError(e);updateOperationUi()}}finally{verifyingFocus=false}
+  }
 
-    if (!token) {
-      setAuthPanels(false)
-      loginShowErr('')
-      return
-    }
-    setAuthPanels(true)
-    $('auth-status').textContent = 'Loading…'
-    try {
-      allCases = await apiGet(token, '/cases')
-      let meEmail = ''
-      try {
-        const me = await apiGet(token, '/auth/me')
-        if (me && me.email) meEmail = String(me.email)
-      } catch (_) {}
-      $('auth-status').textContent =
-        (meEmail ? 'Signed in as ' + meEmail + ' · ' : 'Signed in · ') + allCases.length + ' matter(s).'
-      await restoreComposeDraft()
-    } catch (e) {
-      const msg = e && e.message ? String(e.message) : 'Failed to load matters.'
-      showStatus('msg', msg, true)
-      if (msg === '401 Unauthorized') {
-        await sh().persistTokenAsync('')
-        setAuthPanels(false)
-      }
-    }
+  async function refreshAuthAndCases(){
+    if(activeOperation)activeOperation.cancel();activeOperation=null;recovering=false
+    contextBlocked=false;const generation=++paneGeneration;++selectionGeneration
+    if(draftContext)draftContext.close();draftContext=null
+    allCases=[];selectedCase=null;selectedAttachIds=[];caseFiles=[];caseContacts=[];precedents=[];recipientPick={kind:'none'};loadingCase=false;applying=false
+    $('matter-mode').value='pick';$('folder').innerHTML='<option value="">None (matter root)</option>';$('precedent').innerHTML='<option value="">(none)</option>'
+    $('case-search').value='';$('recipient-pick').innerHTML='';setRecipientPick(recipientPick);updateAttachSummary();setCaseSelection('','');updateMatterPickVisibility();renderCaseResults()
+    showStatus('msg','',false);showStatus('ok','',false);$('actual-recipients').textContent='';$('recipient-mismatch').textContent=''
+    const token=sh().getToken();setAuthPanels(!!token);$('case-search').disabled=true;if(!token)return
+    $('auth-status').textContent='Verifying this draft…'
+    try{
+      const me=await apiGet(token,'/auth/me'), item=Office.context.mailbox.item
+      if(!item||!item.subject||typeof item.subject.setAsync!=='function')throw new Error('Open Canary from this message’s current compose window.')
+      const type=await applyApi().getComposeTypeAsync(item)
+      if(generation!==paneGeneration||token!==sh().getToken())return
+      isReplyCompose=type==='reply'||type==='forward';updateComposeKindUi()
+      draftContext=await CanaryDraftState.open(item,CanaryDraftState.scope(me),type||'newMail',()=>generation===paneGeneration&&token===sh().getToken())
+      const ctx=draftContext,authoritative=ctx.serverState();if(authoritative&&['running','review'].includes(authoritative.status)&&!CanaryApplyOperation.read(ctx)){localStorage.setItem('canary34_operation:'+ctx.owner+':'+ctx.nonce,JSON.stringify({status:'review',caseId:(authoritative.choices||{}).caseId||'',steps:[],choices:authoritative.choices||{}}))}allCases=await apiGet(token,'/cases');await ctx.assertCurrent()
+      $('auth-status').textContent='Signed in as '+me.email+' · this draft only';await sh().persistTokenAsync(token)
+      if(!recoveryNeeded())await restoreComposeDraft()
+      // Only the explicit CMS handoff token on this item can initialize a matter.
+      if(!selectedCase&&!recoveryNeeded()){const subject=await CanaryDraftState.call(item.subject,'getAsync'),parsed=applyApi().parseSubjectCaseToken(subject)
+        if(parsed.caseId){const c=allCases.find(x=>String(x.id)===parsed.caseId);if(c){await selectCase(c);showStatus('ok','Matter suggested by this handoff. Review this draft and Apply to confirm.',false)}}}
+      await currentRecipients();updateMatterPickVisibility();updateOperationUi();renderCaseResults()
+      if(item.addHandlerAsync&&Office.EventType.RecipientsChanged)item.addHandlerAsync(Office.EventType.RecipientsChanged,()=>{if(ctx===draftContext)void currentRecipients()})
+    }catch(e){if(generation===paneGeneration){if(draftContext)draftContext.close();draftContext=null;stateError(e);updateMatterPickVisibility()}}
   }
 
   async function detectComposeKind() {
@@ -594,6 +508,12 @@
   }
 
   Office.onReady(function () {
+    if(!automaticFilingAvailable()){
+      $('send-capability').hidden=false
+      $('send-capability').textContent='Manual filing mode: prepare your message here, then file the sent copy from Sent Items. Automatic filing and on-send checks are unavailable in this mode.'
+      document.querySelector('#matter-mode option[value="none"]').textContent='None — clear the filing association'
+    }
+
     globalThis.canarySendUploadStatus = function (ok, msg) {
       if (ok) {
         showStatus('ok', msg, false)
@@ -605,6 +525,18 @@
     const signIn = $('btn-sign-in')
     if (signIn) signIn.onclick = function () {
       void connectToCanary()
+    }
+    $('btn-refresh-filing').onclick = function () {
+      void (async function(){
+        if(activeOperation||recovering||applying)return
+        const ctx=draftContext;if(!ctx){showStatus('msg','Sign in to Canary, then reopen this draft’s pane to refresh its filing sign-in.',true);return}
+        try{
+          await ctx.assertCurrent();const verified=await ctx.server('state')
+          if(verified.status!=='complete'||!verified.case_id)throw new Error('This draft has no confirmed filing association. Select a matter and Apply first.')
+          await ctx.bind(verified.case_id);await ctx.saveContent();await sh().persistTokenAsync(sh().getToken())
+          showStatus('ok','Filing sign-in refreshed. Recipients, subject, body and attachments were not changed. You can close this pane and send.',false)
+        }catch(e){stateError(e)}
+      })()
     }
     $('btn-logout').onclick = function () {
       void (async function () {
@@ -620,6 +552,10 @@
     const matterMode = $('matter-mode')
     if (matterMode) {
       matterMode.onchange = function () {
+        if(rejectEdit())return
+        if(matterMode.value==='none'){void applyToMessage();return}
+        ++selectionGeneration
+        selectedAttachIds=[];recipientPick={kind:'none'};setRecipientPick(recipientPick);updateAttachSummary();if(draftContext)void saveComposeDraft().catch(stateError)
         updateMatterPickVisibility()
         if (matterMode.value === 'pick' && $('case-search')) {
           $('case-search').focus()
@@ -633,7 +569,7 @@
       })
     }
     $('btn-apply').onclick = function () {
-      void applyToMessage()
+      void applyToMessage().catch(stateError)
     }
     const attachBtn = $('btn-attach-from-file')
     if (attachBtn) {
@@ -642,28 +578,16 @@
       }
     }
 
-    void (async function () {
-      await detectComposeKind()
-      await refreshAuthAndCases()
-      const token = sh().getToken()
-      if (token && sh().bindPendingMatterToComposeItem) {
-        try {
-          const boundCaseId = await sh().bindPendingMatterToComposeItem(token)
-          if (boundCaseId && allCases.length) {
-            const c = allCases.find(function (x) {
-              return String(x.id) === String(boundCaseId)
-            })
-            if (c && (!selectedCase || String(selectedCase.id) !== String(boundCaseId))) {
-              await selectCase(c)
-            }
-          }
-        } catch (_) {}
-      }
-      setInterval(function () {
-        if (globalThis.canaryProcessSendUploadQueue) {
-          void globalThis.canaryProcessSendUploadQueue()
-        }
-      }, 400)
-    })()
+    for(const id of ['folder','precedent'])$(id).addEventListener('change',()=>{if(rejectEdit())return;void saveComposeDraft().then(updateOperationUi).catch(stateError)})
+    if(Office.context.mailbox.addHandlerAsync&&Office.EventType.ItemChanged)Office.context.mailbox.addHandlerAsync(Office.EventType.ItemChanged,()=>{void refreshAuthAndCases()})
+    window.addEventListener('storage',e=>{if(e.key==='canary_outlook_addin_jwt'||e.key==='canary33_auth_epoch')void refreshAuthAndCases()})
+    window.addEventListener('focus',()=>{void verifyFocusedDraft()})
+    window.addEventListener('canary-apply-progress',e=>{if(activeOperation)showStatus('ok',e.detail,false)})
+    $('recover-file').onclick=()=>{void recoverApply(true)};$('recover-none').onclick=()=>{void recoverApply(false)}
+    window.addEventListener('pagehide',()=>{if(activeOperation)activeOperation.cancel();if(draftContext)draftContext.close()})
+    setInterval(()=>{if(draftContext&&draftContext.item!==Office.context.mailbox.item){if(activeOperation)activeOperation.cancel();void refreshAuthAndCases()}},500)
+    void refreshAuthAndCases()
   })
 })()
+
+;(function(){function badge(){var e=document.createElement('small');e.id='canary-runtime-build';e.textContent='Canary runtime 1.0.38.0';e.style.cssText='display:block;padding:8px;color:#52665b;font-size:11px';document.body.appendChild(e)}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',badge);else badge()})();

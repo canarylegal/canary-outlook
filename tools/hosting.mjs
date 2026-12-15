@@ -14,6 +14,9 @@ export function rewriteManifestXml(xml, origin) {
   const from = [TEMPLATE_ORIGIN, 'https://testing.canarylegalsoftware.co.uk', 'https://dev.canarylegalsoftware.co.uk'].filter(x => x !== origin)
   return xml.split(/(<!--[\s\S]*?-->)/g).map(part => part.startsWith('<!--') ? part : from.reduce((s,x) => s.split(x).join(origin),part)).join('')
 }
+function isOriginTemplate(name) {
+  return /\.(?:xml|js|html|json)$/.test(name)
+}
 export function readBundle(file) {
   const bundle = JSON.parse(fs.readFileSync(file, 'utf8'))
   if (bundle.schema !== 1 || !bundle.files || Array.isArray(bundle.files)) throw new Error('Invalid Outlook bundle')
@@ -29,7 +32,7 @@ export function stageBundle(file, output, origin = '') {
   fs.rmSync(path.join(output,'outlook-addin'),{recursive:true,force:true})
   for (const [name, record] of Object.entries(bundle.files)) {
     let data = Buffer.from(record.content,'base64')
-    if (name==='outlook-addin/manifest.xml' || name==='.well-known/microsoft-officeaddins-allowed.json') data=Buffer.from(rewriteManifestXml(data.toString(),origin))
+    if (isOriginTemplate(name)) data=Buffer.from(rewriteManifestXml(data.toString(),origin))
     const target=path.join(output,name);fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,data)
   }
   return bundle
@@ -38,7 +41,7 @@ export function verifyOutput(file, output, origin = '') {
   const bundle=readBundle(file)
   for (const [name,record] of Object.entries(bundle.files)) {
     let expected=Buffer.from(record.content,'base64')
-    if (name==='outlook-addin/manifest.xml' || name==='.well-known/microsoft-officeaddins-allowed.json') expected=Buffer.from(rewriteManifestXml(expected.toString(),origin))
+    if (isOriginTemplate(name)) expected=Buffer.from(rewriteManifestXml(expected.toString(),origin))
     if (!fs.readFileSync(path.join(output,name)).equals(expected)) throw new Error('Outlook output differs: '+name)
   }
   return Object.keys(bundle.files).length

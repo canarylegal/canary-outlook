@@ -172,7 +172,7 @@
         if (opts.onStatus) opts.onStatus(selectedIds.length + ' selected.', false)
       }
       const span = document.createElement('span')
-      span.textContent = f.original_filename || id
+      span.textContent = (f.original_filename || id) + ' — ' + (f.size_bytes == null ? 'size unknown' : Math.ceil(f.size_bytes / 1024) + ' KB') + (f.created_at ? ' · ' + new Date(f.created_at).toLocaleDateString('en-GB') : '') + ' · ' + id.slice(0,8)
       row.appendChild(cb)
       row.appendChild(span)
       list.appendChild(row)

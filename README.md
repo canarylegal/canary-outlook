@@ -28,11 +28,15 @@ npm test
 CANARY_PUBLIC_URL=https://canary.example.org npm run build
 ```
 
-`dist/site/` contains the static site fragment. `dist/bundle.json`, `hosting.mjs` and `lock.json` are the CMS build input. The lock records this repository's commit and SHA-256 digests. Build from a clean committed checkout when updating the CMS pin. Without CANARY_PUBLIC_URL the manifest retains its existing template origin, as the CMS did previously.
+`dist/site/` contains the static site fragment. `dist/bundle.json`, `hosting.mjs` and `lock.json` are the CMS build input. The lock records this repository's commit and SHA-256 digests. Build from a clean committed checkout when updating the CMS pin. Without CANARY_PUBLIC_URL the source retains template origins and is not ready to install.
+
+The synthetic Office.js and browser regression suite is `npm run test:regression`. It requires an external `playwright` installation (available through `NODE_PATH`) and its Chromium browser. Optionally set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to an existing Chromium binary. Tests use local mock APIs and do not send mail or contact a deployment. Screenshots go to ignored `dist/regression/`.
 
 ## Hosting contract
 
-Preserve `/outlook-addin/manifest.xml`, the task/compose/command pages, `/outlook-addin/auth-callback.html`, `/icons/icon{16,32,64,80,128}.png`, and `/.well-known/microsoft-officeaddins-allowed.json` on the existing CMS HTTPS origin. Manifest identity, version 1.0.30.0, permissions, Office.js CDN reference, runtime query versions and callback paths are unchanged. Do not install the same add-in ID at a new origin as part of this source move.
+Preserve `/outlook-addin/manifest.xml`, the task/compose/command pages, `/outlook-addin/auth-callback.html`, `/icons/icon{16,32,64,80,128}.png`, and `/.well-known/microsoft-officeaddins-allowed.json` on the existing CMS HTTPS origin. The current add-in is version **1.0.38.0**, imported from the tested demo. The main manifest keeps the existing add-in identity and permissions. Diagnostic and manual Classic manifests are also included. All manifest, allowlist and event-runtime origins are rendered from `CANARY_PUBLIC_URL`; always set it for a deployable build.
+
+**Backend compatibility:** this version requires the draft, archive and event-auth APIs described in [the integration notes](docs/1.0.38.0.md). Updating the static bundle alone does not add those APIs to an older Core installation.
 
 The server's authentication, Graph and mail-plugin APIs, `/connect/mail-plugin` UI and nginx routing remain in canarycms. Shared icon copies are included to make this build self-contained; changes require coordination with CMS branding.
 

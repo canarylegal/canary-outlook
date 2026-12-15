@@ -123,19 +123,13 @@
       if (atts.length && atts[0] && atts[0].file_id) {
         sourceFileId = String(atts[0].file_id)
       }
-      if (caseId) {
-        try {
-          await syncPendingSend(token, caseId, sourceFileId)
-        } catch (e) {
-          await shared.persistPendingSendAsync(caseId, 86400)
-          await shared.mirrorAuthToEventRuntimeAsync(token)
-          console.warn('Canary handoff pending sync:', e && e.message ? e.message : e)
-        }
-      }
-
+      // Handoff opens its own new item with an explicit matter token.
+      // Never bind a pending handoff to whichever draft happens to be open.
+      await shared.mirrorAuthToEventRuntimeAsync(token)
       await resolveHandoffSubject(token, bundle, caseId)
 
       await apply.openNewMessageFromBundle(bundle)
+      if(globalThis.canarySendUploadStatus)globalThis.canarySendUploadStatus(true,'A separate message was opened. In that message, open Canary and deliberately select its filing matter. No matter is assigned automatically.')
     } catch (e) {
       console.warn('Canary Outlook compose handoff:', e && e.message ? e.message : e)
     } finally {

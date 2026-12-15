@@ -146,3 +146,7 @@ button.ghost {
   color: #b91c1c;
   font-size: 13px;
 }
+
+.attach-picker-row, .attach-picker-row span { min-width: 0; white-space: normal; overflow-wrap: anywhere; box-sizing: border-box; }
+
+body{padding:0;overflow:hidden}.attach-shell{height:100vh;height:100dvh;min-height:0}.picker-root{min-height:0;overflow-y:auto}.attach-foot{flex-shrink:0;position:sticky;bottom:0;background:#fff;z-index:2;display:flex;flex-wrap:wrap;align-items:center;gap:8px}.attach-foot .selection-line{flex:1 0 100%;margin:0}.err{max-height:25vh;overflow:auto;flex-shrink:0}

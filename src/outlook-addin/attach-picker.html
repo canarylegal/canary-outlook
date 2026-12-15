@@ -1,29 +1,34 @@
 <!doctype html>
 <html lang="en">
   <head>
+<meta name="canary-demo-build" content="1.0.38.0">
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Attach from Canary</title>
-    <link rel="stylesheet" href="./styles.css?v=1.0.8.1" />
-    <link rel="stylesheet" href="./attach-picker.css?v=1.0.8.1" />
-  </head>
+    <link rel="stylesheet" href="./styles.css?v=1.0.38.0" />
+    <link rel="stylesheet" href="./attach-picker.css?v=1.0.38.0" />
+  <style>*,*::before,*::after{box-sizing:border-box}body{overflow-wrap:anywhere}button,select,input{max-width:100%}button:focus-visible,a:focus-visible{outline:3px solid #176bb0;outline-offset:2px}[role="status"]{scroll-margin:12px}</style></head>
   <body>
     <div class="attach-shell">
       <header class="attach-head">
         <h1>Attach from Canary</h1>
-        <button type="button" class="ghost" id="btn-cancel">Back</button>
+
       </header>
       <p id="matter-line" class="matter-line muted"></p>
+      <label for="file-search">Search files</label><input id="file-search" type="search" placeholder="Filename or short ID" autocomplete="off" /><p id="file-search-count" class="muted" role="status"></p>
       <div id="picker-root" class="picker-root" role="listbox" aria-label="Case files"></div>
       <footer class="attach-foot">
         <p id="selection-line" class="selection-line muted">No files selected</p>
+        <button type="button" class="ghost" id="btn-cancel">Cancel</button>
         <button type="button" class="primary" id="btn-done" disabled>Done</button>
       </footer>
       <p id="err" class="err" style="display: none"></p>
     </div>
     <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
-    <script src="./outlook-shared.js?v=1.0.8.1"></script>
-    <script src="./outlook-compose-attach-ui.js?v=1.0.8.1"></script>
-    <script src="./attach-picker.js?v=1.0.8.1"></script>
+    <script src="./draft-state.js?v=1.0.38.0"></script>
+    <script src="./outlook-shared.js?v=1.0.38.0"></script>
+    <script src="./outlook-compose-attach-ui.js?v=1.0.38.0"></script>
+    <script src="./compose-apply.js?v=1.0.38.0"></script>
+    <script src="./attach-picker.js?v=1.0.38.0"></script>
   </body>
 </html>

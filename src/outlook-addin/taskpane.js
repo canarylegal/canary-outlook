@@ -1,3 +1,152 @@
+/* Demo-only archive capture. Bundled into each runtime; no dynamic imports. */
+var CanaryDemoArchive = (function () {
+  'use strict'
+  function call(owner, method, args) {
+    return new Promise(function (resolve, reject) {
+      if (!owner || typeof owner[method] !== 'function') return reject(new Error('Outlook does not support '+method+'. File the message from Sent Items.'))
+      var timer = setTimeout(function () { var e=new Error('Outlook did not respond in time.');e.canaryStage='timeout';reject(e) }, 15000)
+      try {
+        owner[method].apply(owner, (args || []).concat(function (r) {
+          clearTimeout(timer)
+          if (r && r.status === Office.AsyncResultStatus.Succeeded) resolve(r.value)
+          else {var e=new Error('Outlook could not complete '+method+'.');e.officeCode=r&&r.error&&r.error.code;reject(e)}
+        }))
+      } catch (e) { clearTimeout(timer); reject(e) }
+    })
+  }
+  function uuid() {
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,function(c){var r=Math.random()*16|0;return(c==='x'?r:(r&3|8)).toString(16)})
+  }
+  function b64(value) {
+    var s=unescape(encodeURIComponent(value)), a='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', out=''
+    for(var i=0;i<s.length;i+=3){var n=(s.charCodeAt(i)<<16)|(s.charCodeAt(i+1)<<8)|s.charCodeAt(i+2);out+=a[n>>>18]+a[n>>>12&63]+(i+1<s.length?a[n>>>6&63]:'=')+(i+2<s.length?a[n&63]:'=')}
+    return out
+  }
+  function recipients(owner, compose) { return compose ? call(owner,'getAsync') : Promise.resolve(owner || []) }
+  function mailbox() { return String(Office.context.mailbox.userProfile.emailAddress || '') }
+  function operation(item) {
+    return call(item,'loadCustomPropertiesAsync').then(function (p) {
+      var key=p.get('canary_demo_archive_id')
+      if(key) return key
+      key=uuid(); p.set('canary_demo_archive_id',key)
+      return call(p,'saveAsync').then(function(){return key})
+    })
+  }
+  function readOperation(item) {
+    if(!item.loadCustomPropertiesAsync) return Promise.resolve('')
+    return call(item,'loadCustomPropertiesAsync').then(function(p){return String(p.get('canary_demo_archive_id') || '')},function(){return ''})
+  }
+  // No filenames, message content, tokens or Office identifiers in diagnostics.
+  var diagnostics=[]
+  function diagnostic(stage,a,ordinal,data,err){
+    var event={build:'1.0.38.0',stage:stage,ordinal:ordinal||0,type:String(a&&a.attachmentType||'unknown').replace(/[^a-zA-Z]/g,'').slice(0,24),format:String(data&&data.format||'').replace(/[^a-zA-Z]/g,'').slice(0,24),size:Number(a&&a.size)||0,code:String(err&&err.officeCode||'').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,40)}
+    diagnostics.push(event);if(diagnostics.length>60)diagnostics.shift()
+  }
+  function captureError(stage,a,ordinal,data,err){
+    diagnostic(stage,a,ordinal,data,err)
+    var reason=stage==='unsupported_format'?'is a cloud link or unsupported Outlook attachment':stage==='encoding'?'returned invalid content':stage==='changed_identifiers'?'changed while Outlook was preparing the message':stage==='timeout'?'did not respond in time':'could not be read from Outlook'
+    var e=new Error((ordinal?'Attachment '+ordinal:'The attachment list')+' '+reason+'. No new archive was uploaded by this capture attempt. Save and reopen the draft, then retry. If it still fails, open Canary and explicitly choose None before sending, then file the complete message from Sent Items.');e.canaryStage=stage;return e
+  }
+  function metadata(a){return JSON.stringify([a.id,a.name,a.size,a.attachmentType,a.isInline,a.contentId])}
+  function checkItem(item){if(item!==Office.context.mailbox.item)throw new Error('The Outlook message changed. Reopen Canary in the intended message.')}
+  async function attachments(item,compose){
+    var until=Date.now()+42000,lastError
+    for(var attempt=0;attempt<3;attempt++){
+      checkItem(item);var list
+      try{list=compose?await call(item,'getAttachmentsAsync'):item.attachments||[]}catch(e){lastError=captureError('enumeration',null,0,null,e);if(attempt===2)throw lastError;continue}
+      var out=[]
+      try{
+        for(var i=0;i<list.length;i++){
+          checkItem(item);var a=list[i],data
+          if(Date.now()>until)throw captureError('timeout',a,i+1)
+          try{data=await call(item,'getAttachmentContentAsync',[a.id])}catch(e){throw captureError(e.canaryStage==='timeout'?'timeout':'content_callback',a,i+1,null,e)}
+          checkItem(item)
+          if(!data||typeof data.content!=='string')throw captureError('encoding',a,i+1,data)
+          var format=String(data.format).toLowerCase(),mime=a.contentType||'application/octet-stream',content=data.content
+          try{
+            if(format==='eml'||format==='icalendar'){mime=format==='eml'?'message/rfc822':'text/calendar';content=b64(content)}
+            else if(format!=='base64')throw captureError('unsupported_format',a,i+1,data)
+            if(content.length%4||!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(content))throw captureError('encoding',a,i+1,data)
+          }catch(e){if(e.canaryStage)throw e;throw captureError('encoding',a,i+1,data)}
+          if(/\.eml$/i.test(a.name||''))mime='message/rfc822'
+          if(a.isInline&&!a.contentId)throw captureError('missing_cid',a,i+1,data)
+          out.push({name:a.name||'attachment',mime:mime,base64:content,is_inline:!!a.isInline,content_id:String(a.contentId||'')})
+          diagnostic('captured',a,i+1,data)
+        }
+        var finalList=compose?await call(item,'getAttachmentsAsync'):item.attachments||[];checkItem(item)
+        if(JSON.stringify(list.map(metadata))!==JSON.stringify(finalList.map(metadata)))throw captureError('changed_identifiers',null,0)
+        return out
+      }catch(e){
+        lastError=e;if(['unsupported_format','encoding','missing_cid'].indexOf(e.canaryStage)>=0||attempt===2||Date.now()>until)throw e
+        // Discard ALL bytes and enumerate again. Never match replacements by name/size.
+        diagnostic('reenumerating',null,0)
+        await new Promise(function(resolve){setTimeout(resolve,400*(attempt+1))})
+      }
+    }
+    throw lastError
+  }
+  function originalDate(item) {
+    var fallback=item.dateTimeCreated
+    if(!item.getAllInternetHeadersAsync) return Promise.resolve(fallback ? new Date(fallback).toISOString() : null)
+    return call(item,'getAllInternetHeadersAsync').then(function(h){
+      var m=/^Date:[ \t]*([^\r\n]+)/im.exec(h || '')
+      return m && isFinite(Date.parse(m[1])) ? m[1] : fallback ? new Date(fallback).toISOString() : null
+    })
+  }
+  function capture(item, compose) {
+    checkItem(item)
+    var base={mode:compose?'send':'read',mailbox:mailbox(),item_id:String(item.itemId || ''),operation_id:'',snapshot:{},capture:{method:compose?'compose_snapshot':'read_snapshot',reason:compose?'before_transport':'original_mime_unavailable'}}
+    function fallback() {
+      return Promise.all([
+        recipients(item.to,compose), recipients(item.cc,compose), item.bcc?recipients(item.bcc,compose):Promise.resolve([]),
+        compose?call(item.subject,'getAsync'):Promise.resolve(item.subject || ''),
+        call(item.body,'getAsync',[Office.CoercionType.Text]), call(item.body,'getAsync',[Office.CoercionType.Html]),
+        attachments(item,compose), compose?operation(item):readOperation(item),
+        compose?Promise.resolve(new Date().toISOString()):originalDate(item),
+        item.from && typeof item.from.getAsync==='function'?call(item.from,'getAsync'):Promise.resolve(item.from || Office.context.mailbox.userProfile)
+      ]).then(function(v){
+        checkItem(item);if(!compose && !v[8]) throw new Error('Original message date is unavailable. Use Outlook’s Save As EML and upload that copy.')
+        base.operation_id=compose?v[7]:''
+        base.snapshot={to:v[0],cc:v[1],bcc:v[2],subject:v[3],text:v[4],html:v[5],attachments:v[6],date:v[8],
+          from:v[9] && v[9].emailAddress ? [v[9]] : mailbox(),message_id:String(item.internetMessageId || '')}
+        if(!compose&&item.getAllInternetHeadersAsync)return call(item,'getAllInternetHeadersAsync').then(function(h){var m=/^X-Canary-Archive-Id:[ \t]*([^\r\n]+)/im.exec(h||'');if(m)base.correlation=m[1].trim();return base})
+        if(!compose&&item.getAllInternetHeadersAsync)return call(item,'getAllInternetHeadersAsync').then(function(h){var m=/^X-Canary-Archive-Id:[ \t]*([^\r\n]+)/im.exec(h||'');if(m)base.correlation=m[1].trim();return base})
+        return base
+      })
+    }
+    if(!compose && typeof item.getAsFileAsync==='function') {
+      return call(item,'getAsFileAsync').then(function(data){checkItem(item);base.original_mime=data;base.capture={method:'original_mime',reason:'office_getAsFileAsync'};return readOperation(item).then(function(id){base.operation_id='';return base})},function(){return fallback()})
+    }
+    return fallback()
+  }
+  function upload(token,root,caseId,payload,copyId) {
+    diagnostic('upload_started',null,0);payload.case_id=caseId
+    if(copyId) payload.copy_id=copyId
+    return new Promise(function(resolve,reject){
+      var xhr=new XMLHttpRequest()
+      xhr.open('POST',root+'/outlook-plugin/archive',true)
+      xhr.timeout=90000
+      xhr.setRequestHeader('Content-Type','application/json')
+      xhr.setRequestHeader('Authorization','Bearer '+token)
+      xhr.onload=function(){
+        var r;try{r=JSON.parse(xhr.responseText)}catch(_){r={}}
+        if(xhr.status<200 || xhr.status>=300){var e=new Error(typeof r.detail==='string'?r.detail:'Archive failed (HTTP '+xhr.status+'). Retry to resume; do not create another copy.');e.status=xhr.status;return reject(e)}
+        diagnostic(r.status==='complete'?'archive_complete':'archive_pending',null,0);resolve(r)
+      }
+      xhr.onerror=xhr.ontimeout=function(){reject(new Error('Archive response was not received. Retry to resume safely; completion has not been confirmed.'))}
+      xhr.send(JSON.stringify(payload))
+    })
+  }
+  function complete(token,root,caseId,payload,copyId,deadline) {
+    return upload(token,root,caseId,payload,copyId).then(function(r){
+      if(r.status==='complete') return r
+      if(Date.now()>=deadline) throw new Error(r.detail || 'Security checks remain pending. Retry to confirm completion.')
+      return new Promise(function(resolve){setTimeout(resolve,1200)}).then(function(){return complete(token,root,caseId,payload,copyId,deadline)})
+    })
+  }
+  return {capture:capture,attachments:attachments,diagnostics:function(){return diagnostics.slice()},upload:upload,complete:complete,call:call,uuid:uuid,build:'1.0.38.0'}
+})()
+
 /* global Office */
 
 ;(function () {
@@ -11,7 +160,7 @@
   /** Outlook master + item category applied after a successful file (client-only). */
   const CANARY_CATEGORY = 'Canary'
   /** Bumped when task pane logic changes — shown in error text so you can confirm the browser loaded the new bundle. */
-  const ADDIN_UI_VERSION = '1.0.11.0'
+  const ADDIN_UI_VERSION = '1.0.38.0'
   const officeMail = function () {
     return globalThis.canaryOutlookShared || {}
   }
@@ -34,6 +183,47 @@
 
   /** @type {Array<{ id: unknown, case_number?: unknown, client_name?: unknown, matter_description?: unknown }>} */
   let allCases = []
+  const completedFiles = new Set()
+  const possibleFiles = new Set()
+  let repeatKey = ''
+  const copyRequests = new Map()
+  let busyFiling = false
+  let observedItem=null, observedIdentity='', contextInvalid=false, focusLost=false
+  function identity(item){return item?String(item.itemId||item.internetMessageId||'')+'|'+(typeof item.subject==='string'?'read':'compose'):''}
+  function invalidateReadContext(){
+    focusLost=true;contextInvalid=true;++filingLookupGeneration;repeatKey='';copyRequests.clear();selectedCaseId='';linkedCaseId='';
+    setCaseSelection('','');resetMailDescriptionField();const search=$('case-search');if(search)search.value='';
+    const extra=$('demo-additional-copy');if(extra)extra.remove();
+    for(const id of ['filing-matches','case-results']){const el=$(id);if(el){el.replaceChildren();el.hidden=true}}
+    show('ok','',false);show('msg','Canary lost focus or Outlook changed messages. Close this pane and reopen Canary from the message you want to file. Filing is disabled until then.',true);
+    document.querySelectorAll('#panel-post-auth input,#panel-post-auth textarea,#panel-post-auth select,#panel-post-auth button').forEach(el=>{if(el.id!=='btn-logout')el.disabled=true});updateFilingButton()
+  }
+  function validRead(item){return !!item&&typeof item.subject==='string'&&item===Office.context.mailbox.item&&identity(item)===observedIdentity&&!contextInvalid&&!focusLost}
+  function verifyRead(){const item=Office.context.mailbox.item;if(!validRead(item))throw new Error('The Outlook context changed. Close Canary and reopen it in this message.');return item}
+  function watchContext(){const item=Office.context.mailbox.item,id=identity(item);if(item!==observedItem||id!==observedIdentity){observedItem=item;observedIdentity=id;onMailItemChanged()}}
+  function fileKey(item, id) {
+    return JSON.stringify([item && (item.internetMessageId || item.itemId), String(id)])
+  }
+  function updateFilingButton() {
+    const item = Office.context.mailbox.item
+    const done = completedFiles.has(fileKey(item, selectedCaseId))
+    const button = $('btn-file')
+    button.disabled = contextInvalid || !item || typeof item.subject!=='string' || busyFiling || !selectedCaseId || done
+    if (repeatKey !== fileKey(item, selectedCaseId)) repeatKey = ''
+    button.textContent = done ? 'Filed to this matter' : busyFiling ? 'Filing…' : repeatKey ? 'File another copy' : 'File this message'
+  }
+  function originalDate(item) {
+    return new Promise(resolve => {
+      const fallback = item.dateTimeCreated || item.dateTimeModified || new Date()
+      if (!item.getAllInternetHeadersAsync) return resolve(fallback)
+      try {
+        item.getAllInternetHeadersAsync(r => {
+          const match = /^Date:[ \t]*([^\r\n]+)/im.exec(String(r && r.value || ''))
+          resolve(match && Number.isFinite(Date.parse(match[1])) ? new Date(match[1]) : fallback)
+        })
+      } catch (_) { resolve(fallback) }
+    })
+  }
   let selectedCaseId = ''
   /** Case id from ``/outlook-plugin/linked-case`` for the current mail item (if any). */
   let linkedCaseId = ''
@@ -71,6 +261,35 @@
     if (!s) return randomMessageId()
     if (s.startsWith('<')) return s
     return `<${s}>`
+  }
+
+  function encode64(value) {
+    var bytes = unescape(encodeURIComponent(value))
+    var alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    var result = ''
+    for (var i = 0; i < bytes.length; i += 3) {
+      var word = (bytes.charCodeAt(i) << 16) | (bytes.charCodeAt(i + 1) << 8) | bytes.charCodeAt(i + 2)
+      result += alphabet[word >> 18] + alphabet[(word >> 12) & 63] +
+        (i + 1 < bytes.length ? alphabet[(word >> 6) & 63] : '=') +
+        (i + 2 < bytes.length ? alphabet[word & 63] : '=')
+    }
+    return result
+  }
+
+  function subjectHeader(value) {
+    var clean = String(value).replace(/[\r\n]+/g, ' ')
+    if (/^[\x20-\x7e]{0,68}$/.test(clean)) return clean
+    var words = [], chunk = ''
+    clean.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\s\S]/g, function (character) {
+      if (encode64(chunk + character).length > 52) {
+        words.push('=?UTF-8?B?' + encode64(chunk) + '?=')
+        chunk = ''
+      }
+      chunk += character
+      return character
+    })
+    if (chunk) words.push('=?UTF-8?B?' + encode64(chunk) + '?=')
+    return words.join('\r\n ')
   }
 
   function formatRecipients(list) {
@@ -114,39 +333,7 @@
    * Roaming alone is often empty on read right after login; ``localStorage`` keeps the session usable.
    */
   function persistTokenAsync(token) {
-    const v = token || ''
-    try {
-      if (v) {
-        localStorage.setItem(LS_KEY, v)
-        localStorage.setItem(LS_API_ORIGIN_KEY, pageOrigin())
-      } else {
-        localStorage.removeItem(LS_KEY)
-        localStorage.removeItem(LS_API_ORIGIN_KEY)
-      }
-    } catch (e) {
-      return Promise.reject(e)
-    }
-    return new Promise((resolve, reject) => {
-      try {
-        Office.context.roamingSettings.set(RS_KEY, v)
-        try {
-          Office.context.roamingSettings.set(RS_API_ORIGIN_KEY, v ? pageOrigin() : '')
-        } catch {
-          /* ignore */
-        }
-        Office.context.roamingSettings.saveAsync((r) => {
-          if (r.status === Office.AsyncResultStatus.Succeeded) {
-            resolve()
-            return
-          }
-          if (v) resolve()
-          else reject(new Error(r.error ? r.error.message : 'Could not clear sign-in.'))
-        })
-      } catch (e) {
-        if (v) resolve()
-        else reject(e)
-      }
-    })
+    return globalThis.canaryOutlookShared.persistTokenAsync(token)
   }
 
   function setAuthPanels(signedIn) {
@@ -176,7 +363,7 @@
     const el = $('mail-description')
     if (!el) return
     if (el.dataset.userEdited === '1') return
-    el.value = await mailItemSubject()
+    const item=Office.context.mailbox.item,stamp=identity(item),value=await mailItemSubject();if(validRead(item)&&identity(item)===stamp&&!el.dataset.userEdited)el.value=value
   }
 
   function resetMailDescriptionField() {
@@ -444,7 +631,7 @@
     })
   }
 
-  function buildSyntheticEml(item, bodyText, displaySubject) {
+  function buildSyntheticEml(item, bodyText, displaySubject, originalWhen) {
     const subj =
       displaySubject != null && String(displaySubject).trim() !== ''
         ? String(displaySubject).trim()
@@ -452,7 +639,7 @@
     const fromDisp = item.from ? formatRecipients([item.from]) : ''
     const toDisp = formatRecipients(item.to || [])
     const ccDisp = formatRecipients(item.cc || [])
-    const when = item.dateTimeModified || item.dateTimeCreated || new Date().toISOString()
+    const when = originalWhen || item.dateTimeCreated || new Date()
     const mid = officeMail().wrapMessageId
       ? officeMail().wrapMessageId(officeMail().safeInternetMessageId(item))
       : wrapMessageId('')
@@ -461,13 +648,13 @@
     hdr += 'From: ' + fromDisp + '\r\n'
     if (toDisp) hdr += 'To: ' + toDisp + '\r\n'
     if (ccDisp) hdr += 'Cc: ' + ccDisp + '\r\n'
-    hdr += 'Subject: ' + subj.replace(/\r|\n/g, ' ') + '\r\n'
+    hdr += 'Subject: ' + subjectHeader(subj) + '\r\n'
     hdr += 'Date: ' + rfc2822(when) + '\r\n'
     hdr += 'Message-ID: ' + mid + '\r\n'
     hdr += 'MIME-Version: 1.0\r\n'
     hdr += 'Content-Type: text/plain; charset="utf-8"\r\n'
     hdr += '\r\n'
-    hdr += (bodyText || '').replace(/\r\n/g, '\n').replace(/\n/g, '\r\n')
+    hdr += (bodyText || '').replace(/\r\n?/g, '\n').replace(/\n/g, '\r\n')
     return new Blob([hdr], { type: 'message/rfc822' })
   }
 
@@ -504,7 +691,7 @@
       }
     }
     const fileBtn = $('btn-file')
-    if (fileBtn) fileBtn.disabled = !selectedCaseId
+    if (fileBtn) updateFilingButton()
   }
 
   function renderCaseResults() {
@@ -575,7 +762,7 @@
   async function refreshLinkedCaseForCurrentItem(offset = 0) {
     const generation = ++filingLookupGeneration
     const hints = $('filing-matches')
-    if (hints && !offset) hints.replaceChildren()
+    if (hints && !offset){hints.hidden=false;hints.replaceChildren()}
     const token = getToken()
     if (!token) {
       linkedCaseId = ''
@@ -636,22 +823,23 @@
       const body = await res.json().catch(function () {
         return null
       })
-      if (generation !== filingLookupGeneration) return
+      if (generation !== filingLookupGeneration || focusLost) return
       if (!res.ok) {
         linkedCaseId = ''
         setCaseSelection('', '')
         renderCaseResults()
         return
       }
-      if (generation !== filingLookupGeneration) return
+      if (generation !== filingLookupGeneration || focusLost) return
       linkedCaseId = ''
       if (hints) {
         const matches = body && Array.isArray(body.matches) ? body.matches : []
         if (!offset) hints.textContent = matches.length
           ? 'Possible email copies — verify before choosing a matter. You can also file to another matter.'
-          : 'No confirmed filing location. Choose a matter below to file this message.'
+          : 'No exact Message-ID match. A send-time archive may use a temporary ID; review the matter before filing another copy.'
         for (const old of hints.querySelectorAll('.filing-more')) old.remove()
         for (const match of matches) {
+          possibleFiles.add(fileKey(item, match.id))
           const row = document.createElement('div')
           const label = document.createElement('span')
           label.textContent = matterLabel(match) + ' — ' + (match.folder_path || 'Root folder') + ' — ' + match.file_name + ' '
@@ -670,7 +858,7 @@
         }
       }
     } catch (_) {
-      if (generation !== filingLookupGeneration) return
+      if (generation !== filingLookupGeneration || focusLost) return
       linkedCaseId = ''
       setCaseSelection('', '')
     }
@@ -678,17 +866,7 @@
   }
 
   /** Called when the user selects a different message (pinned task pane + ItemChanged). */
-  function onMailItemChanged() {
-    show('msg', '', true)
-    show('ok', '', false)
-    resetMailDescriptionField()
-    void syncMailDescriptionField()
-    var si = $('case-search')
-    if (si) si.value = ''
-    linkedCaseId = ''
-    setCaseSelection('', '')
-    void refreshLinkedCaseForCurrentItem()
-  }
+  function onMailItemChanged() {invalidateReadContext()}
 
   function delay(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms))
@@ -883,121 +1061,34 @@
     return lastErr
   }
 
-  async function fileMessageToCase(token, caseId) {
-    const item = Office.context.mailbox.item
-    if (!item) throw new Error('No item is available.')
-
-    if (item.itemType !== Office.MailboxEnums.ItemType.Message) {
-      throw new Error('Only mail messages can be filed (not meetings or other item types).')
+  async function fileMessageToCase(token, caseId, copyId) {
+    const item=verifyRead(),initialIdentity=identity(item)
+    show('msg','Reading the complete email and attachments…',false)
+    show('ok','',false)
+    const payload=await CanaryDemoArchive.capture(item,false)
+    payload.filename=(sanitizeFilename(($('mail-description') && $('mail-description').value) || await mailItemSubject())+'.eml').slice(-240)
+    if(!validRead(item)||identity(item)!==initialIdentity || caseId!==selectedCaseId) throw new Error('Message or matter changed. Select the matter again.')
+    show('msg','Uploading and checking every attachment. Retrying will resume safely…',false)
+    const result=await CanaryDemoArchive.complete(token,apiRoot(),caseId,payload,copyId,Date.now()+90000)
+    if(!validRead(item)||identity(item)!==initialIdentity)return
+    ++filingLookupGeneration;const hints=$('filing-matches');if(hints){hints.textContent='';hints.hidden=true}
+    completedFiles.add(fileKey(item,caseId))
+    if(item!==Office.context.mailbox.item||caseId!==selectedCaseId)return
+    let extra=document.getElementById('demo-additional-copy')
+    if(!extra){extra=document.createElement('button');extra.id='demo-additional-copy';$('btn-file').after(extra)}
+    extra.textContent='File an additional copy…'
+    let confirmed=false
+    extra.onclick=()=>{
+      if(!validRead(item)||identity(item)!==initialIdentity || caseId!==selectedCaseId) return
+      if(!confirmed){confirmed=true;extra.textContent='Confirm additional copy';show('msg','This email is already filed. Confirm only if you deliberately need another copy in this matter.',true);return}
+      copyRequests.set(fileKey(item,caseId),CanaryDemoArchive.uuid())
+      completedFiles.delete(fileKey(item,caseId));extra.remove();updateFilingButton();$('btn-file').click()
     }
 
-    show('msg', '', true)
-    show('ok', '', false)
-
-    let bodyText = ''
-    try {
-      bodyText = await getBodyAsync(item, Office.CoercionType.Text)
-    } catch {
-      bodyText = ''
-    }
-    if (!bodyText || !bodyText.trim()) {
-      try {
-        const html = await getBodyAsync(item, Office.CoercionType.Html)
-        bodyText = String(html || '')
-          .replace(/<br\s*\/?>/gi, '\n')
-          .replace(/<[^>]+>/g, '')
-      } catch {
-        bodyText = ''
-      }
-    }
-
-    const descEl = $('mail-description')
-    const descRaw = descEl ? String(descEl.value || '').trim() : ''
-    const displayBase = descRaw || (await mailItemSubject())
-    const parentName = sanitizeFilename(displayBase) + '.eml'
-    const parentBlob = buildSyntheticEml(item, bodyText, displayBase)
-
-    var outlookItemIdForParent = ''
-    var outlookConversationIdForParent = ''
-    var internetMessageIdForParent = ''
-    try {
-      var mailItem = Office.context.mailbox && Office.context.mailbox.item
-      if (mailItem) outlookItemIdForParent = primaryOutlookItemIdForApi(mailItem)
-      if (mailItem && mailItem.conversationId) outlookConversationIdForParent = String(mailItem.conversationId).trim()
-      if (mailItem && mailItem.internetMessageId) internetMessageIdForParent = String(mailItem.internetMessageId).trim()
-    } catch (_) {
-      /* ignore */
-    }
-    const parent = await uploadMultipart(token, caseId, {
-      blob: parentBlob,
-      filename: parentName,
-      mime: 'message/rfc822',
-      parentFileId: null,
-      outlookItemId: outlookItemIdForParent || undefined,
-      outlookConversationId: outlookConversationIdForParent || undefined,
-      internetMessageId: internetMessageIdForParent || undefined,
-    })
-    const parentId = parent.id
-    let scanPending = parent.scan_state && !["clean", "unscanned"].includes(parent.scan_state)
-
-    const atts = item.attachments || []
-    let n = 0
-    for (const a of atts) {
-      if (shouldSkipAttachment(a)) {
-        continue
-      }
-      const name = sanitizeFilename(a.name || 'attachment')
-      const mime = (a.contentType || 'application/octet-stream').split(';')[0].trim()
-      const content = await getAttachmentContentAsync(item, a.id)
-      const b64 = content && content.content
-      if (!b64) {
-        continue
-      }
-      const blob = base64ToBlob(b64, mime)
-      const attachmentUpload = await uploadMultipart(token, caseId, {
-        blob,
-        filename: name,
-        mime,
-        parentFileId: parentId,
-      })
-      scanPending = scanPending || (attachmentUpload.scan_state && !['clean', 'unscanned'].includes(attachmentUpload.scan_state))
-      n++
-    }
-
-    if (scanPending) {
-      show('ok', 'Uploaded to Canary: security check pending. The email and attachments will be available in Canary after their checks pass.', false)
-      return
-    }
-    show('ok', 'Filed to Canary: parent .eml plus ' + n + ' attachment(s).', false)
-
-    const catWarn = await applyCanaryOutlookCategoryWithRetries(item)
-    if (catWarn) {
-      const graphResult = await applyCategoryTagViaCanaryGraph(item, token)
-      if (graphResult === 'ok') {
-        show('msg', '', true)
-        show(
-          'ok',
-          'Filed to Canary: parent .eml plus ' +
-            n +
-            ' attachment(s). Category “' +
-            CANARY_CATEGORY +
-            '” applied via Microsoft 365 (Graph).',
-          false,
-        )
-      } else {
-        show(
-          'msg',
-          '[' +
-            ADDIN_UI_VERSION +
-            '] Filed to Canary. Outlook could not apply the category; Graph fallback failed: ' +
-            graphResult +
-            ' — Office.js: ' +
-            catWarn,
-          true,
-        )
-      }
-    }
-    void refreshLinkedCaseForCurrentItem()
+    show('msg','',false)
+    show('ok',(result.duplicate?'Already filed':'Filed')+' to matter '+result.case_number+': '+(result.fidelity||'email copy')+'; '+result.attachments+' attachment(s).',false)
+    const warn=await applyCanaryOutlookCategoryWithRetries(item)
+    if(warn&&validRead(item)&&identity(item)===initialIdentity) show('msg','Archive complete. Outlook category could not be applied; no refiling is needed.',false)
   }
 
   async function refreshAuthAndCases() {
@@ -1032,6 +1123,7 @@
 
     try {
       const cases = await apiGetCases(token)
+      if(focusLost)return
       allCases = Array.isArray(cases) ? cases : []
       let meEmail = ''
       try {
@@ -1042,13 +1134,14 @@
       }
       const who = meEmail ? 'Signed in as ' + meEmail : 'Signed in'
       $('auth-status').textContent = who + ' · ' + allCases.length + ' matter(s).'
+      if(focusLost){invalidateReadContext();return}
       if (searchInput) {
         searchInput.disabled = false
         searchInput.placeholder = allCases.length
           ? 'Type to search…'
           : 'No matters yet — create one in Canary web'
       }
-      await refreshLinkedCaseForCurrentItem()
+      renderCaseResults();await refreshLinkedCaseForCurrentItem()
       void ensureMasterCategoryViaCanaryApi()
     } catch (e) {
       const msg = e && e.message ? String(e.message) : 'Failed to load matters.'
@@ -1107,6 +1200,8 @@
       )
     }, 15000)
     Office.onReady(function () {
+    observedItem=Office.context.mailbox.item;observedIdentity=identity(observedItem);setInterval(watchContext,500);window.addEventListener('focus',watchContext);window.addEventListener('blur',invalidateReadContext);document.addEventListener('visibilitychange',()=>{if(document.hidden)invalidateReadContext()});
+
       clearTimeout(bootTimer)
       hideBootStatus()
       initTaskPane()
@@ -1155,28 +1250,26 @@
       const token = getToken()
       const caseId = selectedCaseId
       const item = Office.context.mailbox.item
-      if (!token || !caseId) return
-      $('btn-file').disabled = true
+      const key = fileKey(item, caseId)
+      if (!token || !caseId || !validRead(item) || busyFiling || completedFiles.has(key)) return
+      busyFiling = true
+      updateFilingButton()
       try {
-        if (item && item.categories && typeof item.categories.getAsync === 'function') {
-          try {
-            const cats = await itemCategoriesGetAsync(item)
-            if (hasCanaryCategory(cats)) {
-              const ok = window.confirm(
-                'This message already has the “Canary” Outlook category (it may already be filed). Do you want to file it to Canary again?',
-              )
-              if (!ok) return
-            }
-          } catch {
-            /* ignore — do not block filing */
-          }
-        }
-        await fileMessageToCase(token, caseId)
+        if (repeatKey === key && !copyRequests.has(key)) copyRequests.set(key, CanaryDemoArchive.uuid())
+
+        repeatKey = ''
+        if (Office.context.mailbox.item !== item || selectedCaseId !== caseId) return
+        await fileMessageToCase(token, caseId, copyRequests.get(key))
       } catch (e) {
+        if(!validRead(item)||selectedCaseId!==caseId)return
+        if(e && e.status===409) repeatKey=key
         const msg = e && e.message ? String(e.message) : 'Failed.'
-        show('msg', msg, true)
+        show('msg', completedFiles.has(key) ? 'Parent saved. Verify all attachments before retrying. ' + msg : msg + (e && e.status===409 ? ' Review the existing record. Click File another copy only to confirm an additional archive.' : ''), true)
       } finally {
-        $('btn-file').disabled = false
+        busyFiling = false
+        updateFilingButton()
+        const notice = $('msg').textContent ? $('msg') : $('ok')
+        if (notice.textContent) notice.scrollIntoView({block: 'nearest'})
       }
     }
 
@@ -1193,3 +1286,5 @@
     }
   }
 })()
+
+;(function(){function badge(){var e=document.createElement('small');e.id='canary-runtime-build';e.textContent='Canary runtime 1.0.38.0';e.style.cssText='display:block;padding:8px;color:#52665b;font-size:11px';document.body.appendChild(e)}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',badge);else badge()})();

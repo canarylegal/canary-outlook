@@ -33,8 +33,10 @@
 
   function officeAsync(fn) {
     return new Promise(function (resolve, reject) {
+      const timer=setTimeout(()=>reject(new Error('Outlook did not confirm the change. Review the message before continuing.')),15000)
       try {
         fn(function (result) {
+          clearTimeout(timer)
           if (result.status === Office.AsyncResultStatus.Succeeded) {
             resolve(result.value)
             return
@@ -148,43 +150,21 @@
    * @param {object} bundle
    * @param {{ skipTo?: boolean }} [options]
    */
-  async function applyComposeBundle(bundle, options) {
-    const item = Office.context.mailbox.item
-    if (!item) {
-      throw new Error('Open a compose message first, then open the Canary pane.')
-    }
-
-    const skipTo = !!(options && options.skipTo)
-    if (!skipTo && bundle && bundle.to) {
-      const recipients = parseRecipients(bundle.to)
-      if (recipients.length) {
-        await setToAsync(item, recipients)
-      }
-    }
-    const resolvedSubject = resolveComposeSubject(bundle)
-    if (resolvedSubject || (bundle && bundle.subject != null)) {
-      await setSubjectAsync(item, resolvedSubject)
-    }
-    if (bundle && bundle.body != null) {
-      await prependBodyAsync(item, bundle.body)
-    }
-
-    const atts = (bundle && bundle.attachments) || []
-    let added = 0
-    for (let i = 0; i < atts.length && added < MAX_ATTACH; i++) {
-      const a = atts[i]
-      if (!a || !a.content_base64) continue
-      try {
-        await addAttachmentAsync(item, a.content_base64, a.filename || 'attachment')
-        added += 1
-      } catch (_) {
-        /* best-effort per attachment */
-      }
-    }
-    if (atts.length && !added) {
-      throw new Error('Could not add attachments to the message.')
-    }
-    return added
+  async function applyComposeBundle(bundle,options){
+    const item=options.item, op=options.operation
+    if(!item||!op)throw new Error('Open Canary in the intended draft and try again.')
+    const atts=bundle.attachments||[]
+    if(atts.length>MAX_ATTACH||atts.some(a=>!a||typeof a.content_base64!=='string'))throw new Error('The attachment selection could not be prepared. Review the selected files.')
+    op.plan(atts.map((a,i)=>'Attachment '+(i+1)+': '+String(a.filename||'file')))
+    await op.guard()
+    if(!options.skipTo&&bundle.to){const recipients=parseRecipients(bundle.to);if(recipients.length)await op.step('To recipients',()=>setToAsync(item,recipients))}
+    const subject=resolveComposeSubject(bundle)
+    if(subject||bundle.subject!=null)await op.step('Subject',()=>setSubjectAsync(item,subject))
+    const body=String(bundle.body||'').trim()
+    if(body){const type=await getBodyTypeAsync(item);await op.guard();const prefix=type===Office.CoercionType.Html?plainTextToHtml(body)+'<div><br></div>':body+'\n\n';await op.step('Message body',()=>officeAsync(cb=>item.body.prependAsync(prefix,{coercionType:type},cb)))}
+    for(let i=0;i<atts.length;i++){const a=atts[i];await op.step('Attachment '+(i+1)+': '+String(a.filename||'file'),()=>addAttachmentAsync(item,a.content_base64,a.filename||'attachment'))}
+    await op.guard();const finalSubject=await CanaryDraftState.call(item.subject,'getAsync');await op.guard();const clean=parseSubjectCaseToken(finalSubject);if(clean.caseId)await op.step('Internal filing marker removed',()=>setSubjectAsync(item,clean.cleanSubject))
+    return atts.length
   }
 
   const CANARY_CATEGORY = 'Canary'
@@ -226,7 +206,7 @@
         }
       }
       const resolvedSubject = resolveComposeSubject(bundle)
-      if (resolvedSubject) {
+      if (resolvedSubject || (bundle && bundle.case_id)) {
         params.subject = resolvedSubject
       }
       const bodyText = String((bundle && bundle.body) || '').trim()
@@ -235,9 +215,10 @@
       }
       const attachments = []
       const atts = (bundle && bundle.attachments) || []
+      if(atts.length>MAX_ATTACH)throw new Error('Select no more than 25 attachments.')
       for (let i = 0; i < atts.length && attachments.length < MAX_ATTACH; i++) {
         const a = atts[i]
-        if (!a || !a.content_base64) continue
+        if(!a || typeof a.content_base64!=='string')throw new Error('Attachment content missing. Reopen the picker and try again.')
         attachments.push({
           type: Office.MailboxEnums.AttachmentType.File,
           name: String(a.filename || 'attachment').trim() || 'attachment',

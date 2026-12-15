@@ -206,3 +206,12 @@ label.attach-row input {
 .recipient-pick {
   max-height: 160px;
 }
+
+/* Demo narrow-pane readability; retain existing Canary colours. */
+.panel,.field,.case-selected,.attach-row span,#attach-selected-summary{min-width:0;overflow-wrap:anywhere}
+button,select,input{max-width:100%}
+#msg,#ok{overflow-wrap:anywhere;white-space:pre-wrap;scroll-margin:12px}
+.case-selected{font-weight:600;padding:8px 0}
+@media(max-width:340px){body{padding:8px}.row>*{min-width:0}button{white-space:normal}}
+
+#filing-destination,#recovery-description{overflow-wrap:anywhere}#apply-recovery{border:1px solid #d1d5db;border-radius:6px;padding:8px;margin:8px 0}#apply-recovery button{width:100%;margin:4px 0;white-space:normal}

@@ -1,14 +1,16 @@
 <!doctype html>
 <html lang="en">
   <head>
+<meta name="canary-demo-build" content="1.0.38.0">
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Canary — Compose from matter</title>
-    <link rel="stylesheet" href="./styles.css?v=1.0.11.0" />
-  </head>
+    <link rel="stylesheet" href="./styles.css?v=1.0.38.0" />
+  <style>*,*::before,*::after{box-sizing:border-box}body{overflow-wrap:anywhere}button,select,input{max-width:100%}button:focus-visible,a:focus-visible{outline:3px solid #176bb0;outline-offset:2px}[role="status"]{scroll-margin:12px}</style></head>
   <body>
     <div class="stack">
       <h1>Compose from matter</h1>
+      <p id="send-capability" role="status" class="muted" hidden></p>
 
       <div id="panel-pre-auth" class="panel">
         <p class="muted">
@@ -25,7 +27,7 @@
         <label class="field">
           <span>Matter</span>
           <select id="matter-mode">
-            <option value="pick">Select matter…</option>
+            <option value="pick">Use a matter</option>
             <option value="none">None — do not file on send</option>
           </select>
         </label>
@@ -51,7 +53,8 @@
               Reply or forward — <strong>To</strong> stays as in your message. Merge fields still apply.
             </p>
             <div id="recipient-pick" class="case-results recipient-pick"></div>
-            <p id="recipient-selected" class="muted"></p>
+            <p id="actual-recipients" role="status" class="muted"></p><p id="recipient-mismatch" role="status" class="muted"></p>
+        <p id="recipient-selected" class="muted"></p>
           </div>
 
           <label class="field">
@@ -64,22 +67,26 @@
           <div class="field" id="attach-section">
             <span>Attachments from Canary</span>
             <button type="button" class="secondary" id="btn-attach-from-file">Attach from file…</button>
-            <p id="attach-selected-summary" class="muted">No files selected for attach.</p>
+            <p id="attach-selected-summary" role="status" aria-live="polite" class="muted">No files selected for attach.</p>
           </div>
         </div>
 
+        <div id="apply-recovery" hidden role="status"><p id="recovery-description"></p><button type="button" id="recover-file">Keep current content and file on send</button><button type="button" id="recover-none">Keep current content without filing</button></div>
+        <p id="filing-destination" role="status"></p>
         <button type="button" id="btn-apply" class="primary" disabled>Apply to message</button>
-        <div id="msg" class="error" style="display: none"></div>
-        <div id="ok" class="ok" style="display: none"></div>
+        <div id="msg" role="alert" class="error" style="display: none"></div>
+        <div id="ok" role="status" aria-live="polite" class="ok" style="display: none"></div>
+        <button type="button" id="btn-refresh-filing" class="secondary">Refresh filing sign-in</button>
         <button type="button" id="btn-logout" class="btn-block">Sign out</button>
       </div>
     </div>
 
     <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
-    <script src="./outlook-shared.js?v=1.0.28.0"></script>
-    <script src="./compose-apply.js?v=1.0.28.0"></script>
-    <script src="./compose-handoff-poll.js?v=1.0.28.0"></script>
-    <script src="./send-upload-queue.js?v=1.0.28.0"></script>
-    <script src="./compose-pane.js?v=1.0.28.0"></script>
+    <script src="./apply-operation.js?v=1.0.38.0"></script>
+    <script src="./draft-state.js?v=1.0.38.0"></script>
+    <script src="./outlook-shared.js?v=1.0.38.0"></script>
+    <script src="./compose-apply.js?v=1.0.38.0"></script>
+    <script src="./compose-handoff-poll.js?v=1.0.38.0"></script>
+    <script src="./compose-pane.js?v=1.0.38.0"></script>
   </body>
 </html>

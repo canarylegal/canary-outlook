@@ -1,7 +1,13 @@
 {
   "allowed": [
-    "https://YOUR_CANARY_PUBLIC_URL/outlook-addin/commands.html",
+    "https://YOUR_CANARY_PUBLIC_URL/outlook-addin/commands-launch.js",
+    "https://YOUR_CANARY_PUBLIC_URL/outlook-addin/commands-launch.js?v=1.0.36.0",
+    "https://YOUR_CANARY_PUBLIC_URL/outlook-addin/commands-launch.js?v=1.0.38.0",
     "https://YOUR_CANARY_PUBLIC_URL/outlook-addin/commands.js",
-    "https://YOUR_CANARY_PUBLIC_URL/outlook-addin/outlook-shared.js"
+    "https://YOUR_CANARY_PUBLIC_URL/outlook-addin/commands.js?v=1.0.36.0",
+    "https://YOUR_CANARY_PUBLIC_URL/outlook-addin/commands.js?v=1.0.38.0",
+    "https://YOUR_CANARY_PUBLIC_URL/outlook-addin/outlook-shared.js",
+    "https://YOUR_CANARY_PUBLIC_URL/outlook-addin/outlook-shared.js?v=1.0.36.0",
+    "https://YOUR_CANARY_PUBLIC_URL/outlook-addin/outlook-shared.js?v=1.0.38.0"
   ]
 }

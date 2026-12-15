@@ -1,791 +1,244 @@
-/* global Office, OfficeRuntime */
-/**
- * Event-based activation: OnMessageSend — save a synthetic .eml to Canary when a matter is known
- * (pending send from Canary web, or thread match via conversation id / linked metadata).
- * Loaded from commands.html (WebView runtime). Keep upload/MIME helpers aligned with taskpane.js.
- */
-;(function () {
+/* Demo-only archive capture. Bundled into each runtime; no dynamic imports. */
+var CanaryDemoArchive = (function () {
   'use strict'
-
-  Office.onReady()
-
-  const LS_KEY = 'canary_outlook_addin_jwt'
-  const LS_API_ORIGIN_KEY = 'canary_outlook_addin_api_origin'
-  const RS_KEY = 'canary_jwt'
-  const RS_API_ORIGIN_KEY = 'canary_api_origin'
-  const RS_PENDING_CASE_KEY = 'canary_pending_send_case_id'
-  const RS_PENDING_EXPIRES_KEY = 'canary_pending_send_expires_ms'
-  const ADDIN_SEND_VERSION = '1.0.28.0'
-  const SEND_ALLOW_MS = 28000
-
-  function pageOrigin() {
-    try {
-      if (window.location && window.location.href) {
-        var u = new URL(window.location.href)
-        return u.origin
-      }
-    } catch (_) {}
-    return ''
-  }
-
-  function apiRoot() {
-    var origin = ''
-    try {
-      var fromLs = localStorage.getItem(LS_API_ORIGIN_KEY)
-      if (fromLs) origin = String(fromLs).trim().replace(/\/$/, '')
-    } catch (_) {}
-    if (!origin) {
-      try {
-        var fromRo = Office.context.roamingSettings.get(RS_API_ORIGIN_KEY)
-        if (fromRo) origin = String(fromRo).trim().replace(/\/$/, '')
-      } catch (_) {}
-    }
-    if (!origin) origin = pageOrigin()
-    if (!origin) return ''
-    return origin + '/api'
-  }
-
-  function getToken() {
-    try {
-      var fromLs = localStorage.getItem(LS_KEY)
-      if (fromLs) return String(fromLs)
-    } catch (_) {}
-    try {
-      return Office.context.roamingSettings.get(RS_KEY) || ''
-    } catch (_) {
-      return ''
-    }
-  }
-
-  function getTokenAsync() {
-    var shared = globalThis.canaryOutlookShared
-    if (shared && shared.getTokenAsync) {
-      return shared.getTokenAsync()
-    }
-    if (typeof OfficeRuntime !== 'undefined' && OfficeRuntime.storage && OfficeRuntime.storage.getItem) {
-      return OfficeRuntime.storage.getItem(LS_KEY)
-        .then(function (fromRt) {
-          if (fromRt) return String(fromRt)
-          return getToken()
-        })
-        .catch(function () {
-          return getToken()
-        })
-    }
-    return Promise.resolve(getToken())
-  }
-
-  function authHeaders(token) {
-    var h = new Headers()
-    if (token) h.set('Authorization', 'Bearer ' + token)
-    h.set('Accept', 'application/json')
-    return h
-  }
-
-  function jsonAuthHeaders(token) {
-    var h = authHeaders(token)
-    h.set('Content-Type', 'application/json')
-    return h
-  }
-
-  function xhrRequest(url, options) {
+  function call(owner, method, args) {
     return new Promise(function (resolve, reject) {
-      var xhr = new XMLHttpRequest()
-      xhr.open(options.method || 'GET', url, true)
-      var headers = options.headers || {}
-      if (headers.forEach) {
-        headers.forEach(function (value, key) {
-          xhr.setRequestHeader(key, value)
-        })
-      } else if (typeof headers === 'object') {
-        Object.keys(headers).forEach(function (key) {
-          xhr.setRequestHeader(key, headers[key])
-        })
-      }
-      xhr.onload = function () {
-        resolve({
-          ok: xhr.status >= 200 && xhr.status < 300,
-          status: xhr.status,
-          text: function () {
-            return Promise.resolve(xhr.responseText || '')
-          },
-          json: function () {
-            try {
-              return Promise.resolve(JSON.parse(xhr.responseText || 'null'))
-            } catch (e) {
-              return Promise.reject(e)
-            }
-          },
-        })
-      }
-      xhr.onerror = function () {
-        reject(new Error('Network request failed'))
-      }
-      xhr.send(options.body == null ? null : options.body)
+      if (!owner || typeof owner[method] !== 'function') return reject(new Error('Outlook does not support '+method+'. File the message from Sent Items.'))
+      var timer = setTimeout(function () { var e=new Error('Outlook did not respond in time.');e.canaryStage='timeout';reject(e) }, 15000)
+      try {
+        owner[method].apply(owner, (args || []).concat(function (r) {
+          clearTimeout(timer)
+          if (r && r.status === Office.AsyncResultStatus.Succeeded) resolve(r.value)
+          else {var e=new Error('Outlook could not complete '+method+'.');e.officeCode=r&&r.error&&r.error.code;reject(e)}
+        }))
+      } catch (e) { clearTimeout(timer); reject(e) }
     })
   }
-
-  function httpFetch(url, options) {
-    options = options || {}
-    if (typeof fetch === 'function') {
-      return fetch(url, options).catch(function (err) {
-        return xhrRequest(url, options).catch(function () {
-          throw err
-        })
-      })
-    }
-    return xhrRequest(url, options)
+  function uuid() {
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,function(c){var r=Math.random()*16|0;return(c==='x'?r:(r&3|8)).toString(16)})
   }
-
-  function logCapture(token, step, detail, caseId) {
-    var msg = '[Canary send ' + ADDIN_SEND_VERSION + '] ' + step + (detail ? ': ' + detail : '')
-    try {
-      console.warn(msg)
-    } catch (_) {}
-    if (!token) return
-    var root = apiRoot()
-    if (!root) return
-    httpFetch(root + '/outlook-plugin/send-capture-log', {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer ' + token,
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        step: String(step || '').slice(0, 64),
-        detail: detail ? String(detail).slice(0, 2000) : null,
-        case_id: caseId ? String(caseId).slice(0, 64) : null,
-      }),
-    }).catch(function () {})
+  function b64(value) {
+    var s=unescape(encodeURIComponent(value)), a='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', out=''
+    for(var i=0;i<s.length;i+=3){var n=(s.charCodeAt(i)<<16)|(s.charCodeAt(i+1)<<8)|s.charCodeAt(i+2);out+=a[n>>>18]+a[n>>>12&63]+(i+1<s.length?a[n>>>6&63]:'=')+(i+2<s.length?a[n&63]:'=')}
+    return out
   }
-
-  function sanitizeFilename(name) {
-    var n = String(name || '').trim()
-    if (!n) return 'sent-message'
-    n = n.replace(/[^A-Za-z0-9._@-]+/g, '_').replace(/^[._-]+|[._-]+$/g, '')
-    return n || 'sent-message'
+  function recipients(owner, compose) { return compose ? call(owner,'getAsync') : Promise.resolve(owner || []) }
+  function mailbox() { return String(Office.context.mailbox.userProfile.emailAddress || '') }
+  function operation(item) {
+    return call(item,'loadCustomPropertiesAsync').then(function (p) {
+      var key=p.get('canary_demo_archive_id')
+      if(key) return key
+      key=uuid(); p.set('canary_demo_archive_id',key)
+      return call(p,'saveAsync').then(function(){return key})
+    })
   }
-
-  function officeMail() {
-    return globalThis.canaryOutlookShared || {}
+  function readOperation(item) {
+    if(!item.loadCustomPropertiesAsync) return Promise.resolve('')
+    return call(item,'loadCustomPropertiesAsync').then(function(p){return String(p.get('canary_demo_archive_id') || '')},function(){return ''})
   }
-
-  function formatRecipients(list) {
-    if (!list || !list.length) return ''
-    return list
-      .map(function (r) {
-        if (!r) return ''
-        var em = String(r.emailAddress || '').trim()
-        var name = String(r.displayName || '').trim().replace(/"/g, '')
-        if (name) return '"' + name + '" <' + em + '>'
-        return em
-      })
-      .filter(Boolean)
-      .join(', ')
+  // No filenames, message content, tokens or Office identifiers in diagnostics.
+  var diagnostics=[]
+  function diagnostic(stage,a,ordinal,data,err){
+    var event={build:'1.0.38.0',stage:stage,ordinal:ordinal||0,type:String(a&&a.attachmentType||'unknown').replace(/[^a-zA-Z]/g,'').slice(0,24),format:String(data&&data.format||'').replace(/[^a-zA-Z]/g,'').slice(0,24),size:Number(a&&a.size)||0,code:String(err&&err.officeCode||'').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,40)}
+    diagnostics.push(event);if(diagnostics.length>60)diagnostics.shift()
   }
-
-  function rfc2822(d) {
-    try {
-      return new Date(d).toUTCString()
-    } catch (_) {
-      return new Date().toUTCString()
-    }
+  function captureError(stage,a,ordinal,data,err){
+    diagnostic(stage,a,ordinal,data,err)
+    var reason=stage==='unsupported_format'?'is a cloud link or unsupported Outlook attachment':stage==='encoding'?'returned invalid content':stage==='changed_identifiers'?'changed while Outlook was preparing the message':stage==='timeout'?'did not respond in time':'could not be read from Outlook'
+    var e=new Error((ordinal?'Attachment '+ordinal:'The attachment list')+' '+reason+'. No new archive was uploaded by this capture attempt. Save and reopen the draft, then retry. If it still fails, open Canary and explicitly choose None before sending, then file the complete message from Sent Items.');e.canaryStage=stage;return e
   }
-
-  function composeFromLine(item) {
-    try {
-      if (item.from && item.from.emailAddress) {
-        return formatRecipients([item.from])
-      }
-    } catch (_) {}
-    try {
-      var p = Office.context.mailbox.userProfile
-      var em = p && p.emailAddress ? String(p.emailAddress).trim() : ''
-      var dn = p && p.displayName ? String(p.displayName).trim().replace(/"/g, '') : ''
-      if (em && dn) return '"' + dn + '" <' + em + '>'
-      return em
-    } catch (_) {}
-    return ''
-  }
-
-  function safeInternetMessageId(item) {
-    try {
-      var v = item && item.internetMessageId
-      if (typeof v === 'string') {
-        var s = v.trim()
-        if (s && s.indexOf('[object') < 0) return s
-      }
-    } catch (_) {}
-    return ''
-  }
-
-  function wrapMessageId(id) {
-    var s = String(id || '').trim()
-    if (!s || s.indexOf('[object') >= 0) return '<sent@canary-outlook-addin>'
-    if (s.charAt(0) === '<') return s
-    return '<' + s + '>'
-  }
-
-  function getSubjectAsync(item) {
-    var om = officeMail()
-    if (om.getSubjectAsync) return om.getSubjectAsync(item)
-    return new Promise(function (resolve) {
-      if (!item || !item.subject) {
-        resolve('')
-        return
-      }
-      try {
-        if (typeof item.subject === 'string') {
-          resolve(String(item.subject).trim())
-          return
+  function metadata(a){return JSON.stringify([a.id,a.name,a.size,a.attachmentType,a.isInline,a.contentId])}
+  function checkItem(item){if(item!==Office.context.mailbox.item)throw new Error('The Outlook message changed. Reopen Canary in the intended message.')}
+  async function attachments(item,compose){
+    var until=Date.now()+42000,lastError
+    for(var attempt=0;attempt<3;attempt++){
+      checkItem(item);var list
+      try{list=compose?await call(item,'getAttachmentsAsync'):item.attachments||[]}catch(e){lastError=captureError('enumeration',null,0,null,e);if(attempt===2)throw lastError;continue}
+      var out=[]
+      try{
+        for(var i=0;i<list.length;i++){
+          checkItem(item);var a=list[i],data
+          if(Date.now()>until)throw captureError('timeout',a,i+1)
+          try{data=await call(item,'getAttachmentContentAsync',[a.id])}catch(e){throw captureError(e.canaryStage==='timeout'?'timeout':'content_callback',a,i+1,null,e)}
+          checkItem(item)
+          if(!data||typeof data.content!=='string')throw captureError('encoding',a,i+1,data)
+          var format=String(data.format).toLowerCase(),mime=a.contentType||'application/octet-stream',content=data.content
+          try{
+            if(format==='eml'||format==='icalendar'){mime=format==='eml'?'message/rfc822':'text/calendar';content=b64(content)}
+            else if(format!=='base64')throw captureError('unsupported_format',a,i+1,data)
+            if(content.length%4||!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(content))throw captureError('encoding',a,i+1,data)
+          }catch(e){if(e.canaryStage)throw e;throw captureError('encoding',a,i+1,data)}
+          if(/\.eml$/i.test(a.name||''))mime='message/rfc822'
+          if(a.isInline&&!a.contentId)throw captureError('missing_cid',a,i+1,data)
+          out.push({name:a.name||'attachment',mime:mime,base64:content,is_inline:!!a.isInline,content_id:String(a.contentId||'')})
+          diagnostic('captured',a,i+1,data)
         }
-        if (typeof item.subject.getAsync === 'function') {
-          item.subject.getAsync(function (r) {
-            if (r.status === Office.AsyncResultStatus.Succeeded) {
-              resolve(String(r.value || '').trim())
-              return
-            }
-            resolve('')
-          })
-          return
-        }
-      } catch (_) {}
-      resolve('')
-    })
-  }
-
-  function buildSyntheticEmlCompose(item, bodyText, displaySubject, fromLine) {
-    var subj =
-      displaySubject != null && String(displaySubject).trim() !== ''
-        ? String(displaySubject).trim()
-        : '(no subject)'
-    var toDisp = formatRecipients(item.to || [])
-    var ccDisp = formatRecipients(item.cc || [])
-    var when = new Date().toISOString()
-    var om = officeMail()
-    var mid =
-      om.wrapMessageId && om.safeInternetMessageId
-        ? om.wrapMessageId(om.safeInternetMessageId(item))
-        : wrapMessageId(safeInternetMessageId(item))
-    var hdr = ''
-    hdr += 'From: ' + (fromLine || '') + '\r\n'
-    if (toDisp) hdr += 'To: ' + toDisp + '\r\n'
-    if (ccDisp) hdr += 'Cc: ' + ccDisp + '\r\n'
-    hdr += 'Subject: ' + subj.replace(/\r|\n/g, ' ') + '\r\n'
-    hdr += 'Date: ' + rfc2822(when) + '\r\n'
-    hdr += 'Message-ID: ' + mid + '\r\n'
-    hdr += 'MIME-Version: 1.0\r\n'
-    hdr += 'Content-Type: text/plain; charset="utf-8"\r\n'
-    hdr += '\r\n'
-    hdr += (bodyText || '').replace(/\r\n/g, '\n').replace(/\n/g, '\r\n')
-    return new Blob([hdr], { type: 'message/rfc822' })
-  }
-
-  function graphRestItemIdFromItem(item) {
-    if (!item || !item.itemId) return ''
-    var raw = String(item.itemId).trim()
-    try {
-      var mb = Office.context.mailbox
-      if (mb && typeof mb.convertToRestId === 'function') {
-        var RV = Office.MailboxEnums && Office.MailboxEnums.RestVersion
-        var ver = RV && RV.v2_0 != null ? RV.v2_0 : 'v2.0'
-        var converted = mb.convertToRestId(raw, ver)
-        if (converted) return String(converted).trim()
+        var finalList=compose?await call(item,'getAttachmentsAsync'):item.attachments||[];checkItem(item)
+        if(JSON.stringify(list.map(metadata))!==JSON.stringify(finalList.map(metadata)))throw captureError('changed_identifiers',null,0)
+        return out
+      }catch(e){
+        lastError=e;if(['unsupported_format','encoding','missing_cid'].indexOf(e.canaryStage)>=0||attempt===2||Date.now()>until)throw e
+        // Discard ALL bytes and enumerate again. Never match replacements by name/size.
+        diagnostic('reenumerating',null,0)
+        await new Promise(function(resolve){setTimeout(resolve,400*(attempt+1))})
       }
-    } catch (_) {}
-    return raw
+    }
+    throw lastError
   }
-
-  function primaryOutlookItemIdForApi(item) {
-    var rest = graphRestItemIdFromItem(item)
-    if (rest) return rest
-    try {
-      if (item && item.itemId) return String(item.itemId).trim()
-    } catch (_) {}
-    return ''
-  }
-
-  function getBodyAsync(item, coercionType) {
-    return new Promise(function (resolve, reject) {
-      try {
-        item.body.getAsync(coercionType, function (r) {
-          if (r.status !== Office.AsyncResultStatus.Succeeded) {
-            reject(new Error(r.error ? r.error.message : 'getAsync failed'))
-            return
-          }
-          resolve(String(r.value || ''))
-        })
-      } catch (e) {
-        reject(e)
-      }
+  function originalDate(item) {
+    var fallback=item.dateTimeCreated
+    if(!item.getAllInternetHeadersAsync) return Promise.resolve(fallback ? new Date(fallback).toISOString() : null)
+    return call(item,'getAllInternetHeadersAsync').then(function(h){
+      var m=/^Date:[ \t]*([^\r\n]+)/im.exec(h || '')
+      return m && isFinite(Date.parse(m[1])) ? m[1] : fallback ? new Date(fallback).toISOString() : null
     })
   }
-
-  function base64ToBlob(base64, mime) {
-    var bin = atob(base64)
-    var bytes = new Uint8Array(bin.length)
-    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-    return new Blob([bytes], { type: mime || 'application/octet-stream' })
-  }
-
-  function getAttachmentTypeEnum() {
-    return Office.MailboxEnums && Office.MailboxEnums.AttachmentType ? Office.MailboxEnums.AttachmentType : null
-  }
-
-  function shouldSkipAttachment(att) {
-    if (!att || !att.id) return true
-    var T = getAttachmentTypeEnum()
-    if (T && att.attachmentType === T.Reference) return true
-    return false
-  }
-
-  function getAttachmentContentAsync(item, id) {
-    return new Promise(function (resolve, reject) {
-      try {
-        item.getAttachmentContentAsync(id, function (r) {
-          if (r.status !== Office.AsyncResultStatus.Succeeded) {
-            reject(new Error(r.error ? r.error.message : 'getAttachmentContentAsync failed'))
-            return
-          }
-          resolve(r.value)
-        })
-      } catch (e) {
-        reject(e)
-      }
-    })
-  }
-
-  async function uploadMultipart(token, caseId, payload) {
-    var fd = new FormData()
-    fd.append('upload', payload.blob, payload.filename)
-    fd.append('folder', '')
-    if (payload.parentFileId) fd.append('parent_file_id', payload.parentFileId)
-    else {
-      if (payload.outlookItemId) fd.append('outlook_item_id', payload.outlookItemId)
-      if (payload.outlookConversationId) fd.append('outlook_conversation_id', payload.outlookConversationId)
-      var imid = (payload.internetMessageId || '').trim()
-      if (imid) fd.append('source_internet_message_id', imid)
-    }
-
-    var res = await httpFetch(apiRoot() + '/cases/' + encodeURIComponent(caseId) + '/files', {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + token },
-      body: fd,
-    })
-    var body = await res.json().catch(function () {
-      return null
-    })
-    if (!res.ok) {
-      var detail = body && typeof body === 'object' && body.detail
-      var msg = typeof detail === 'string' ? detail : 'Upload failed (' + res.status + ')'
-      throw new Error(msg)
-    }
-    if (!body || typeof body !== 'object' || !body.id) {
-      throw new Error('Upload succeeded but no file id returned.')
-    }
-    return body
-  }
-
-  async function fetchPending(token) {
-    var res = await httpFetch(apiRoot() + '/mail-plugin/pending-send', { headers: authHeaders(token) })
-    var body = await res.json().catch(function () {
-      return null
-    })
-    if (!res.ok || !body || typeof body !== 'object') return { active: false }
-    return body
-  }
-
-  async function clearPending(token) {
-    await httpFetch(apiRoot() + '/mail-plugin/pending-send', {
-      method: 'DELETE',
-      headers: authHeaders(token),
-    }).catch(function () {})
-  }
-
-  async function resolveLinkedCase(token, outlookItemId, internetMessageId, conversationId) {
-    var res = await httpFetch(apiRoot() + '/mail-plugin/linked-case', {
-      method: 'POST',
-      headers: jsonAuthHeaders(token),
-      body: JSON.stringify({
-        outlook_item_id: outlookItemId || null,
-        internet_message_id: internetMessageId || null,
-        conversation_id: conversationId || null,
-      }),
-    })
-    var body = await res.json().catch(function () {
-      return null
-    })
-    if (!res.ok || !body || !body.linked_case || !body.linked_case.id) return ''
-    return '' // Identifier matches require an explicit matter choice in the task pane.
-  }
-
-  function readPendingCaseIdFromRoaming() {
-    try {
-      var expRaw = Office.context.roamingSettings.get(RS_PENDING_EXPIRES_KEY)
-      var exp = parseInt(String(expRaw || '0'), 10)
-      if (exp && Date.now() > exp) return ''
-      return String(Office.context.roamingSettings.get(RS_PENDING_CASE_KEY) || '').trim()
-    } catch (_) {
-      return ''
-    }
-  }
-
-  async function readPendingCaseIdAsync() {
-    var shared = globalThis.canaryOutlookShared
-    if (shared && shared.readPendingSendCaseIdAsync) {
-      return shared.readPendingSendCaseIdAsync()
-    }
-    var fromRoaming = readPendingCaseIdFromRoaming()
-    if (fromRoaming) return fromRoaming
-    if (typeof OfficeRuntime === 'undefined' || !OfficeRuntime.storage || !OfficeRuntime.storage.getItem) {
-      return ''
-    }
-    try {
-      var arr = await Promise.all([
-        OfficeRuntime.storage.getItem(RS_PENDING_CASE_KEY).catch(function () {
-          return ''
-        }),
-        OfficeRuntime.storage.getItem(RS_PENDING_EXPIRES_KEY).catch(function () {
-          return ''
-        }),
-      ])
-      var id = arr[0] ? String(arr[0]).trim() : ''
-      var exp = parseInt(String(arr[1] || '0'), 10)
-      if (id && exp && Date.now() > exp) return ''
-      return id
-    } catch (_) {
-      return ''
-    }
-  }
-
-  function sh() {
-    return globalThis.canaryOutlookShared || {}
-  }
-
-  function snapshotAttachments(item) {
-    var atts = item.attachments || []
-    var chain = Promise.resolve([])
-    for (var i = 0; i < atts.length; i++) {
-      ;(function (a) {
-        if (shouldSkipAttachment(a)) return
-        chain = chain.then(function (list) {
-          return getAttachmentContentAsync(item, a.id)
-            .then(function (content) {
-              var b64 = content && content.content
-              if (!b64) return list
-              list.push({
-                name: sanitizeFilename(a.name || 'attachment'),
-                mime: (a.contentType || 'application/octet-stream').split(';')[0].trim(),
-                b64: b64,
-              })
-              return list
-            })
-            .catch(function () {
-              return list
-            })
-        })
-      })(atts[i])
-    }
-    return chain
-  }
-
-  function snapshotMessage(item) {
-    var imid = safeInternetMessageId(item)
-    var conv = ''
-    try {
-      if (item.conversationId) conv = String(item.conversationId).trim()
-    } catch (_) {}
-    return getBodyAsync(item, Office.CoercionType.Text)
-      .catch(function () {
-        return ''
+  function capture(item, compose) {
+    checkItem(item)
+    var base={mode:compose?'send':'read',mailbox:mailbox(),item_id:String(item.itemId || ''),operation_id:'',snapshot:{},capture:{method:compose?'compose_snapshot':'read_snapshot',reason:compose?'before_transport':'original_mime_unavailable'}}
+    function fallback() {
+      return Promise.all([
+        recipients(item.to,compose), recipients(item.cc,compose), item.bcc?recipients(item.bcc,compose):Promise.resolve([]),
+        compose?call(item.subject,'getAsync'):Promise.resolve(item.subject || ''),
+        call(item.body,'getAsync',[Office.CoercionType.Text]), call(item.body,'getAsync',[Office.CoercionType.Html]),
+        attachments(item,compose), compose?operation(item):readOperation(item),
+        compose?Promise.resolve(new Date().toISOString()):originalDate(item),
+        item.from && typeof item.from.getAsync==='function'?call(item.from,'getAsync'):Promise.resolve(item.from || Office.context.mailbox.userProfile)
+      ]).then(function(v){
+        checkItem(item);if(!compose && !v[8]) throw new Error('Original message date is unavailable. Use Outlook’s Save As EML and upload that copy.')
+        base.operation_id=compose?v[7]:''
+        base.snapshot={to:v[0],cc:v[1],bcc:v[2],subject:v[3],text:v[4],html:v[5],attachments:v[6],date:v[8],
+          from:v[9] && v[9].emailAddress ? [v[9]] : mailbox(),message_id:String(item.internetMessageId || '')}
+        if(!compose&&item.getAllInternetHeadersAsync)return call(item,'getAllInternetHeadersAsync').then(function(h){var m=/^X-Canary-Archive-Id:[ \t]*([^\r\n]+)/im.exec(h||'');if(m)base.correlation=m[1].trim();return base})
+        if(!compose&&item.getAllInternetHeadersAsync)return call(item,'getAllInternetHeadersAsync').then(function(h){var m=/^X-Canary-Archive-Id:[ \t]*([^\r\n]+)/im.exec(h||'');if(m)base.correlation=m[1].trim();return base})
+        return base
       })
-      .then(function (bodyText) {
-        if (bodyText && String(bodyText).trim()) return bodyText
-        return getBodyAsync(item, Office.CoercionType.Html)
-          .then(function (html) {
-            return String(html || '')
-              .replace(/<br\s*\/?>/gi, '\n')
-              .replace(/<[^>]+>/g, '')
-          })
-          .catch(function () {
-            return ''
-          })
-      })
-      .then(function (bodyText) {
-        return getSubjectAsync(item).then(function (subj) {
-          return snapshotAttachments(item).then(function (attachments) {
-            return {
-              bodyText: bodyText,
-              subject: subj,
-              fromLine: composeFromLine(item),
-              imid: imid,
-              conv: conv,
-              to: item.to || [],
-              cc: item.cc || [],
-              attachments: attachments,
-            }
-          })
-        })
-      })
-  }
-
-  function uploadSnapshot(token, caseId, snap, caseSource, usedPending) {
-    var displayBase = (snap.subject || '').trim() || 'sent-message'
-    var parentBlob = buildSyntheticEmlCompose(
-      { to: snap.to || [], cc: snap.cc || [] },
-      snap.bodyText,
-      displayBase,
-      snap.fromLine,
-    )
-    var parentName = sanitizeFilename(displayBase) + '.eml'
-    return uploadMultipart(token, caseId, {
-      blob: parentBlob,
-      filename: parentName,
-      mime: 'message/rfc822',
-      parentFileId: null,
-      outlookItemId: undefined,
-      outlookConversationId: snap.conv || undefined,
-      internetMessageId: snap.imid || undefined,
-    })
-      .then(function (parent) {
-        var parentId = parent.id
-        var chain = Promise.resolve(parentId)
-        for (var i = 0; i < snap.attachments.length; i++) {
-          ;(function (att) {
-            chain = chain.then(function (pid) {
-              return uploadMultipart(token, caseId, {
-                blob: base64ToBlob(att.b64, att.mime),
-                filename: att.name,
-                mime: att.mime,
-                parentFileId: pid,
-              }).then(function () {
-                return pid
-              })
-            })
-          })(snap.attachments[i])
-        }
-        return chain.then(function (pid) {
-          if (usedPending) {
-            var shared = sh()
-            if (shared.clearPendingSendAsync) return shared.clearPendingSendAsync(token).then(function () { return pid })
-            return clearPending(token).then(function () { return pid })
-          }
-          return pid
-        })
-      })
-      .then(function (parentId) {
-        logCapture(token, 'filed_ok', 'source=' + caseSource + ' parent=' + String(parentId), caseId)
-      })
-      .catch(function (err) {
-        logCapture(
-          token,
-          'capture_error',
-          err && err.message ? String(err.message) : String(err),
-          caseId,
-        )
-      })
-  }
-
-  async function captureSendToCanary(event) {
-    var completed = false
-    var safetyTimer = null
-
-    function finishOk() {
-      if (completed) return
-      completed = true
-      if (safetyTimer != null) clearTimeout(safetyTimer)
-      try {
-        event.completed({ allowEvent: true })
-      } catch (_) {}
     }
-
-    safetyTimer = setTimeout(function () {
-      logCapture('', 'capture_timeout', 'Allowing send after ' + SEND_ALLOW_MS + 'ms safety timeout.', null)
-      finishOk()
-    }, SEND_ALLOW_MS)
-
-    var token = ''
-    try {
-      token = await getTokenAsync()
-      if (!token) {
-        logCapture('', 'skip_no_token', 'Sign in via File to Case before sending.', null)
-        finishOk()
-        return
-      }
-      if (!apiRoot()) {
-        logCapture(token, 'skip_no_api_root', 'Could not resolve Canary API origin.', null)
-        finishOk()
-        return
-      }
-
-      var item = Office.context.mailbox.item
-      var Msg = Office.MailboxEnums && Office.MailboxEnums.ItemType && Office.MailboxEnums.ItemType.Message
-      if (!item || (Msg != null && item.itemType !== Msg)) {
-        logCapture(token, 'skip_not_message', 'Item is not a mail message.', null)
-        finishOk()
-        return
-      }
-
-      var oid = ''
-      var imid = ''
-      var conv = ''
-      try {
-        oid = primaryOutlookItemIdForApi(item)
-      } catch (_) {}
-      try {
-        imid = safeInternetMessageId(item)
-      } catch (_) {}
-      try {
-        if (item.conversationId) conv = String(item.conversationId).trim()
-      } catch (_) {}
-
-      var subjectToken = { caseId: '', cleanSubject: '' }
-      var applyCompose = globalThis.canaryOutlookApplyCompose
-      if (applyCompose && applyCompose.parseSubjectCaseToken) {
-        var rawSubj = await getSubjectAsync(item)
-        subjectToken = applyCompose.parseSubjectCaseToken(rawSubj)
-        if (subjectToken.caseId && subjectToken.cleanSubject !== rawSubj && item.subject && item.subject.setAsync) {
-          await new Promise(function (resolve) {
-            item.subject.setAsync(subjectToken.cleanSubject, function () {
-              resolve()
-            })
-          })
-        }
-      }
-
-      var itemCaseId = ''
-      if (sh().readCaseIdFromItemAsync) {
-        itemCaseId = await sh().readCaseIdFromItemAsync(item)
-      }
-
-      var pending = await fetchPending(token)
-      var roamingCaseId = await readPendingCaseIdAsync()
-      var linkedCaseId = await resolveLinkedCase(token, oid || '', imid || '', conv || '')
-      var caseId = ''
-      var usedPending = false
-      var caseSource = ''
-      if (itemCaseId) {
-        caseId = itemCaseId
-        usedPending = true
-        caseSource = 'item_custom'
-      } else if (subjectToken && subjectToken.caseId) {
-        caseId = subjectToken.caseId
-        usedPending = true
-        caseSource = 'subject_token'
-      } else if (pending && pending.active && pending.case_id) {
-        caseId = String(pending.case_id)
-        usedPending = true
-        caseSource = 'server_pending'
-      } else if (roamingCaseId) {
-        caseId = roamingCaseId
-        usedPending = true
-        caseSource = 'roaming_pending'
-      } else if (linkedCaseId) {
-        caseId = linkedCaseId
-        caseSource = 'linked_thread'
-      }
-
-      if (!caseId) {
-        logCapture(
-          token,
-          'skip_no_case',
-          'No item matter, subject token, pending send, or linked thread (conv=' + (conv || 'none') + ').',
-          null,
-        )
-        finishOk()
-        return
-      }
-
-      logCapture(token, 'capture_start', 'source=' + caseSource + ' v=' + ADDIN_SEND_VERSION, caseId)
-      await applyCanaryCategoryToItem(item)
-      var snap = await snapshotMessage(item)
-      try {
-        await uploadSnapshot(token, caseId, snap, caseSource, usedPending)
-      } catch (uploadErr) {
-        logCapture(
-          token,
-          'capture_error',
-          uploadErr && uploadErr.message ? String(uploadErr.message) : String(uploadErr),
-          caseId,
-        )
-      }
-      finishOk()
-    } catch (err) {
-      logCapture(
-        token,
-        'capture_error',
-        err && err.message ? String(err.message) : String(err),
-        null,
-      )
-      finishOk()
+    if(!compose && typeof item.getAsFileAsync==='function') {
+      return call(item,'getAsFileAsync').then(function(data){checkItem(item);base.original_mime=data;base.capture={method:'original_mime',reason:'office_getAsFileAsync'};return readOperation(item).then(function(id){base.operation_id='';return base})},function(){return fallback()})
     }
+    return fallback()
   }
-
-  function applyGraphCategoryTag(token, item) {
-    return new Promise(function (resolve) {
-      var mailbox = ''
-      try {
-        var prof = Office.context.mailbox && Office.context.mailbox.userProfile
-        if (prof && prof.emailAddress) mailbox = String(prof.emailAddress).trim()
-      } catch (_) {}
-      var restId = graphRestItemIdFromItem(item)
-      var internetMid = safeInternetMessageId(item)
-      if (!mailbox || !restId) {
-        resolve()
-        return
+  function upload(token,root,caseId,payload,copyId) {
+    diagnostic('upload_started',null,0);payload.case_id=caseId
+    if(copyId) payload.copy_id=copyId
+    return new Promise(function(resolve,reject){
+      var xhr=new XMLHttpRequest()
+      xhr.open('POST',root+'/outlook-plugin/archive',true)
+      xhr.timeout=90000
+      xhr.setRequestHeader('Content-Type','application/json')
+      xhr.setRequestHeader('Authorization','Bearer '+token)
+      xhr.onload=function(){
+        var r;try{r=JSON.parse(xhr.responseText)}catch(_){r={}}
+        if(xhr.status<200 || xhr.status>=300){var e=new Error(typeof r.detail==='string'?r.detail:'Archive failed (HTTP '+xhr.status+'). Retry to resume; do not create another copy.');e.status=xhr.status;return reject(e)}
+        diagnostic(r.status==='complete'?'archive_complete':'archive_pending',null,0);resolve(r)
       }
-      httpFetch(apiRoot() + '/outlook-plugin/graph-tag-category', {
-        method: 'POST',
-        headers: jsonAuthHeaders(token),
-        body: JSON.stringify({
-          mailbox: mailbox,
-          rest_item_id: restId,
-          internet_message_id: internetMid || null,
-        }),
-      })
-        .then(function () {
-          resolve()
-        })
-        .catch(function () {
-          resolve()
-        })
+      xhr.onerror=xhr.ontimeout=function(){reject(new Error('Archive response was not received. Retry to resume safely; completion has not been confirmed.'))}
+      xhr.send(JSON.stringify(payload))
     })
   }
-
-  function applyCanaryCategoryToItem(item) {
-    return new Promise(function (resolve) {
-      if (!item || !item.categories || typeof item.categories.addAsync !== 'function') {
-        resolve()
-        return
-      }
-      item.categories.addAsync(['Canary'], function (r) {
-        if (r.status === Office.AsyncResultStatus.Succeeded) {
-          resolve()
-          return
-        }
-        var msg = (r.error && r.error.message) || ''
-        if (/already|duplicate|same category|in the list/i.test(msg)) {
-          resolve()
-          return
-        }
-        resolve()
-      })
+  function complete(token,root,caseId,payload,copyId,deadline) {
+    return upload(token,root,caseId,payload,copyId).then(function(r){
+      if(r.status==='complete') return r
+      if(Date.now()>=deadline) throw new Error(r.detail || 'Security checks remain pending. Retry to confirm completion.')
+      return new Promise(function(resolve){setTimeout(resolve,1200)}).then(function(){return complete(token,root,caseId,payload,copyId,deadline)})
     })
   }
+  return {capture:capture,attachments:attachments,diagnostics:function(){return diagnostics.slice()},upload:upload,complete:complete,call:call,uuid:uuid,build:'1.0.38.0'}
+})()
 
-  function onMessageSendHandler(event) {
-    void captureSendToCanary(event)
+
+/* Event runtime credentials: never copy a credential into message properties or headers. */
+var CanaryEventAuth=(function(){
+  var root='https://YOUR_CANARY_PUBLIC_URL/api', recovery='Open Canary in this draft, sign in again if prompted, then choose Refresh filing sign-in. Your message has not been sent.'
+  function get(store,key){try{return store&&store.getItem(key)||''}catch(_){return ''}}
+  function request(token,path,body,source){return new Promise(function(resolve,reject){
+    var x=new XMLHttpRequest();x.open(body?'POST':'GET',root+path,true);x.timeout=15000
+    x.setRequestHeader('Authorization','Bearer '+token);x.setRequestHeader('Content-Type','application/json');x.setRequestHeader('X-Canary-Auth-Source',source||'unknown')
+    x.onload=function(){var r;try{r=JSON.parse(x.responseText)}catch(_){r={}}
+      if(x.status>=200&&x.status<300)return resolve(r)
+      var d=r.detail,e=new Error(x.status===401?recovery:typeof d==='string'?d:d&&d.message||'Canary could not verify this request. Reopen Canary in this draft.');e.status=x.status;e.authCode=d&&d.code||'';reject(e)}
+    x.onerror=x.ontimeout=function(){reject(new Error('Canary did not respond. Retry sending to resume safely.'))};x.send(body?JSON.stringify(body):null)
+  })}
+  async function resolve(expectedUser){
+    var candidates=[],seen=[],ls=typeof localStorage!=='undefined'?localStorage:null
+    function add(source,value,epoch){if(typeof value==='string'&&value&&seen.indexOf(value)<0){seen.push(value);candidates.push({source:source,token:value,epoch:epoch||''})}}
+    add('browser',get(ls,'canary_outlook_addin_jwt'),get(ls,'canary33_auth_epoch'))
+    if(typeof OfficeRuntime!=='undefined'&&OfficeRuntime.storage){try{add('runtime',await OfficeRuntime.storage.getItem('canary_outlook_addin_jwt'),await OfficeRuntime.storage.getItem('canary33_auth_epoch'))}catch(_){}}
+    try{add('roaming',Office.context.roamingSettings.get('canary_jwt'),Office.context.roamingSettings.get('canary33_auth_epoch'))}catch(_){}
+    for(var i=0;i<candidates.length;i++){
+      var c=candidates[i],me
+      try{me=await request(c.token,'/outlook-plugin/event-session',null,c.source)}catch(e){if(e.status===401)continue;throw e}
+      // Never fall back to another signed-in account to revive an old draft.
+      if(expectedUser&&String(me.user_id)!==expectedUser)throw new Error('This draft belongs to a different Canary sign-in. Reopen Canary and review its filing association.')
+      c.user_id=String(me.user_id);return c
+    }
+    throw new Error(recovery)
   }
+  return {resolve:resolve,request:request,recovery:recovery,build:'1.0.38.0'}
+})()
 
-  function registerSendHandler() {
-    try {
-      Office.actions.associate('onMessageSendHandler', onMessageSendHandler)
-    } catch (_) {}
+/* One self-contained handler for both WebView and Classic JavaScript runtimes. */
+;(function(){
+  'use strict'
+  var api=CanaryDemoArchive, root='https://YOUR_CANARY_PUBLIC_URL/api'
+  function parse(s){try{return JSON.parse(s)}catch(_){return null}}
+  var request=CanaryEventAuth.request
+  async function run(event){
+    var finished=false,deadline=Date.now()+110000
+    function finish(e){if(finished)return;finished=true;clearTimeout(timer);event.completed(e?{allowEvent:false,errorMessage:String(e.message||e).slice(0,450)}:{allowEvent:true})}
+    var timer=setTimeout(function(){finish(new Error('Complete archive not confirmed. Retry to resume safely; do not create a new copy.'))},115000)
+    try{
+      var item=Office.context.mailbox.item;if(!item)return finish()
+      var p=await api.call(item,'loadCustomPropertiesAsync'),subject=await api.call(item.subject,'getAsync')
+      var match=/^\[CANARY:([0-9a-f-]{36})\]\s*/i.exec(subject),b=parse(p.get('canary33_binding')),caseId=match?match[1]:String(p.get('canary_case_id')||'')
+      var saved=parse(p.get('canary33_state'))
+      // An untouched unlinked message needs no Canary authentication.
+      if(!caseId&&!saved&&!b)return finish()
+      if(['in_progress','review'].indexOf(String(p.get('canary34_apply_status')||''))>=0)throw new Error('A Canary Apply needs review. Open Canary in this message and choose a recovery option before sending.')
+      var expected=(b&&b.owner||saved&&saved.owner||'').split('|')[0]
+      var credential=await CanaryEventAuth.resolve(expected),auth=credential.token,me={id:credential.user_id}
+      var mail=String(Office.context.mailbox.userProfile.emailAddress||'').toLowerCase(),actualId=''
+      if(saved&&saved.item_id){
+        actualId=item.getItemIdAsync?String(await api.call(item,'getItemIdAsync')):String(item.itemId||'')
+        if(!actualId||actualId!==saved.item_id)throw new Error('The saved message identity changed. Reopen Canary before sending.')
+        await request(auth,'/outlook-plugin/event-draft',{item_id:actualId,mailbox:mail,action:'state',nonce:saved.nonce,case_id:caseId},credential.source)
+      }
+      if(p.get('canary34_suppress')==='1'){if(match)await api.call(item.subject,'setAsync',[subject.replace(match[0],'')]);return finish()}
+      if(!caseId)return finish()
+      var state=null
+      if(item.sessionData){try{state=parse(await api.call(item.sessionData,'getAsync',['canary33_state']))}catch(_){}}
+      // A reopened saved draft can use its verified item-bound property state.
+      // The server independently verified the current user/mailbox/item/nonce/matter above.
+      if(!state&&saved&&actualId&&saved.item_id===actualId)state=saved
+      var epoch=credential.epoch
+      if(!match){
+        if(!b||!state||!actualId||state.status!=='open'||state.item_id!==actualId||b.item_id!==actualId||state.nonce!==b.nonce||state.appliedCase!==caseId||b.caseId!==caseId||b.owner!==state.owner||b.owner.split('|')[0]!==String(me.id)||b.owner.split('|')[1]!==mail)
+          throw new Error('This draft’s matter association needs review. Open Canary in this draft and choose Refresh filing sign-in before sending.')
+        if(epoch&&b.owner.split('|')[2]!==epoch)throw new Error(CanaryEventAuth.recovery)
+      }
+      if(finished)return
+      if(match){
+        // Keep the explicit token until a verified binding has been persisted.
+        var nonce=state&&state.nonce||api.uuid(),owner=String(me.id)+'|'+mail+'|'+epoch
+        state={version:33,owner:owner,nonce:nonce,status:'open',appliedCase:caseId,values:{caseId:caseId},updated:Date.now()}
+        if(!item.sessionData)throw new Error('Open Canary in this draft to review the matter; this Outlook host cannot verify draft isolation.')
+        await api.call(item.sessionData,'setAsync',['canary33_state',JSON.stringify(state)])
+        p.set('canary33_binding',JSON.stringify({version:33,owner:owner,nonce:nonce,caseId:caseId}));p.set('canary_case_id',caseId);p.set('canary_demo_archive_id',nonce)
+        await api.call(p,'saveAsync');await api.call(item.subject,'setAsync',[subject.replace(match[0],'')])
+      }
+      var payload=await api.capture(item,true);if(finished)return
+      var signed=await request(auth,'/outlook-plugin/archive-correlation',{case_id:caseId,mailbox:payload.mailbox,operation_id:payload.operation_id})
+      await api.call(item.internetHeaders,'setAsync',[{'X-Canary-Archive-Id':signed.correlation}]);payload.correlation=signed.correlation
+      payload.filename=(payload.snapshot.subject||'sent-message').replace(/[\\/:*?"<>|]/g,'_').slice(0,220)+'.eml'
+      if(finished)return
+      var result=await api.complete(auth,root,caseId,payload,null,deadline)
+      if(!result||result.status!=='complete')throw new Error('Canary has not confirmed a complete archive.')
+      // SessionData ends with this item. Keep its ID for a cancelled transport
+      // send/retry; no global state is reused for a later draft.
+      finish()
+    }catch(e){finish(e)}
   }
-
-  registerSendHandler()
-  Office.onReady(function () {
-    registerSendHandler()
-  })
+  Office.actions.associate('onMessageSendHandler',run)
+  if(Office.onReady)Office.onReady(function(){Office.actions.associate('onMessageSendHandler',run)})
 })()

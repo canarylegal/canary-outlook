@@ -4,15 +4,15 @@ import fs from 'node:fs'
 import vm from 'node:vm'
 const source=fs.readFileSync(new URL('../src/outlook-addin/taskpane.js',import.meta.url),'utf8')
 const body=source.slice(source.indexOf('  async function fileMessageToCase('),source.indexOf('  async function refreshAuthAndCases('))
-for (const pendingPart of ['parent','attachment']) test('pending '+pendingPart+' uploads never get a filed category',async()=>{
- const shown=[];let calls=0
- const item={itemType:'message',attachments:[{id:'a',name:'a.txt',contentType:'text/plain'}]}
- const context=vm.createContext({Office:{context:{mailbox:{item}},MailboxEnums:{ItemType:{Message:'message'}},CoercionType:{Text:'text'}},
-  show:(...args)=>shown.push(args),getBodyAsync:async()=> 'body',$:()=>null,mailItemSubject:async()=> 'subject',sanitizeFilename:x=>x,
-  buildSyntheticEml:()=>new Blob(['body']),primaryOutlookItemIdForApi:()=>'',shouldSkipAttachment:()=>false,getAttachmentContentAsync:async()=>({content:'YQ=='}),base64ToBlob:()=>new Blob(['a']),
-  uploadMultipart:async()=>({id:'file-'+(++calls),scan_state:(pendingPart==='parent'?calls===1:calls===2)?'pending':'clean'}),
-  applyCanaryOutlookCategoryWithRetries:()=>{throw Error('Must not tag pending upload')},refreshLinkedCaseForCurrentItem:()=>{},Blob})
+for (const status of ['pending','rejected']) test(status+' archives never get a filed category or completion receipt',async()=>{
+ let categories=0,uploads=0;const shown=[],item={itemId:'synthetic-item'}
+ const context=vm.createContext({Promise,Date,JSON,Math,Error,setTimeout,clearTimeout,verifyRead:()=>item,identity:()=>item.itemId,validRead:()=>true,selectedCaseId:'case',show:(...args)=>shown.push(args),$:()=>null,sanitizeFilename:x=>x,mailItemSubject:async()=> 'subject',apiRoot:()=>'',Office:{context:{mailbox:{item}}},applyCanaryOutlookCategoryWithRetries:()=>categories++,XMLHttpRequest:function(){this.open=()=>{};this.setRequestHeader=()=>{};this.send=()=>{uploads++;this.status=200;this.responseText=JSON.stringify({status,detail:'Security checks remain pending.'});this.onload()}}})
+ vm.runInContext(source.slice(0,source.indexOf('/* global Office */')),context)
+ // Use the real archive completion gate, with an expired deadline to avoid a polling delay.
+ const complete=context.CanaryDemoArchive.complete
+ context.CanaryDemoArchive.capture=async()=>({snapshot:{subject:'synthetic'}})
+ context.CanaryDemoArchive.complete=(token,root,caseId,payload,copyId)=>complete(token,root,caseId,payload,copyId,0)
  vm.runInContext(body+'\nglobalThis.file=fileMessageToCase',context)
- await context.file('token','case');assert.equal(calls,2)
- assert.ok(shown.some(x=>String(x[1]).includes('security check pending')))
+ await assert.rejects(()=>context.file('synthetic','case'),/Security checks remain pending/)
+ assert.equal(uploads,1);assert.equal(categories,0);assert(!shown.some(x=>x[0]==='ok'&&x[1]))
 })

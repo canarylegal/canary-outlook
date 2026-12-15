@@ -60,6 +60,9 @@
   }
 
   function mirrorAuthToEventRuntimeAsync(token) {
+    const epoch=localStorage.getItem('canary33_auth_epoch')||''
+    try{Office.context.roamingSettings.set('canary33_auth_epoch',epoch);Office.context.roamingSettings.saveAsync(function(){})}catch(_){}
+    if(typeof OfficeRuntime!=='undefined'&&OfficeRuntime.storage)void OfficeRuntime.storage.setItem('canary33_auth_epoch',epoch).catch(function(){})
     if (typeof OfficeRuntime === 'undefined' || !OfficeRuntime.storage || !OfficeRuntime.storage.setItem) {
       return Promise.resolve()
     }
@@ -137,27 +140,8 @@
   }
 
   async function bindPendingMatterToComposeItem(token) {
-    const item = Office.context.mailbox && Office.context.mailbox.item
-    if (!item || !token) return ''
-    const existing = await readCaseIdFromItemAsync(item)
-    if (existing) return existing
-    let caseId = ''
-    try {
-      const res = await fetch(apiRoot() + '/mail-plugin/pending-send', { headers: authHeaders(token) })
-      const body = await res.json().catch(function () {
-        return null
-      })
-      if (res.ok && body && body.active && body.case_id) {
-        caseId = String(body.case_id)
-      }
-    } catch (_) {}
-    if (!caseId) caseId = readPendingSendCaseIdSync()
-    if (!caseId) caseId = await readPendingSendCaseIdAsync()
-    if (!caseId) return ''
-    await persistCaseOnItemAsync(item, caseId)
-    await persistPendingSendAsync(caseId, 86400)
-    await mirrorAuthToEventRuntimeAsync(token)
-    return caseId
+    // Mailbox-wide pending state is not evidence about the current message.
+    return ''
   }
 
   /** OnMessageSend may run before roaming settings hydrate — prefer OfficeRuntime.storage. */
@@ -229,6 +213,7 @@
 
   function persistTokenAsync(token) {
     const v = token || ''
+    if(!v) localStorage.setItem('canary33_auth_epoch',String(Date.now())+'-'+Math.random())
     try {
       if (v) {
         localStorage.setItem(LS_KEY, v)
