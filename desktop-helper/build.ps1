@@ -13,5 +13,5 @@ if ($LASTEXITCODE -ne 0) { throw 'Helper tests failed' }
 & $compiler /nologo /target:winexe /main:CanaryOutlook.Program "/out:$out\CanaryOutlook.exe" @refs $source
 if ($LASTEXITCODE -ne 0) { throw 'Helper compilation failed' }
 Copy-Item (Join-Path $PSScriptRoot 'README.md') $out
-Compress-Archive -Force -Path "$out\CanaryOutlook.exe", "$out\README.md" -DestinationPath "$out\CanaryClassicOutlook.zip"
-Get-FileHash "$out\CanaryClassicOutlook.zip" -Algorithm SHA256
+Compress-Archive -Force -Path "$out\CanaryOutlook.exe", "$out\README.md" -DestinationPath "$out\CanaryOutlook.zip"
+Get-FileHash "$out\CanaryOutlook.zip" -Algorithm SHA256

@@ -1,4 +1,4 @@
-name: Classic Outlook helper
+name: Outlook desktop helper
 on:
   workflow_dispatch:
   push:
@@ -18,7 +18,7 @@ jobs:
         run: ./desktop-helper/build.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: classic-outlook-helper
-          path: desktop-helper/build/CanaryClassicOutlook.zip
+          name: outlook-desktop-helper
+          path: desktop-helper/build/CanaryOutlook.zip
           if-no-files-found: error
           retention-days: 30

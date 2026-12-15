@@ -5,7 +5,7 @@ Source, tests and build tools for two separate Outlook integrations:
 | Component | Purpose | Installation |
 | --- | --- | --- |
 | [Outlook browser add-in](src/outlook-addin/) | Work with Canary from inside Outlook, including filing email and attaching documents. | Canary hosts a pinned web bundle; install its manifest in supported Outlook clients. |
-| [Classic Outlook desktop helper](desktop-helper/README.md) | Open Canary's stored `.eml` copy directly in classic Outlook, even if the original mailbox message is unavailable. | Install the Windows helper for each user who needs this action. |
+| [Outlook desktop helper](desktop-helper/README.md) | Open Canary's stored `.eml` copy directly in Classic or New Outlook, even if the original mailbox message is unavailable. | Install the Windows helper for each user who needs this action. |
 
 The helper does not install the add-in, and the add-in does not install the helper. Authentication and mail APIs remain in Canary CMS. This repository change does not deploy either component.
 
@@ -17,7 +17,7 @@ See the [helper guide](desktop-helper/README.md) for requirements, setup, update
 ./desktop-helper/build.ps1
 ```
 
-This runs 35 checks and produces `desktop-helper/build/CanaryClassicOutlook.zip`. The current helper is unsigned and supports classic Outlook only. The [source record](desktop-helper/SOURCE.md) identifies the working build imported here.
+This runs 66 checks and produces `desktop-helper/build/CanaryOutlook.zip`. The current helper is unsigned and supports Classic and New Outlook on Windows. The [source record](desktop-helper/SOURCE.md) identifies the working build imported here.
 
 ## Add-in build and test
 

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.ComponentModel;
 using System.IO;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Net.Http;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -10,6 +11,8 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.1.0.0")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 
 namespace CanaryOutlook
@@ -28,7 +31,7 @@ namespace CanaryOutlook
             if (stage == "download")
                 advice = "The helper could not download the email. Check this PC's connection, proxy and security software, then try again from Canary.";
             else if (stage == "Outlook launch")
-                advice = "The email downloaded, but Windows could not start classic Outlook. Open Outlook normally, then check the Outlook executable in the helper setup.";
+                advice = "The email downloaded, but Windows could not open the email in your selected Outlook. Open Outlook normally, then check the Outlook choice in the helper setup.";
             else if (stage == "email protection")
                 advice = "The email downloaded, but Windows could not mark it as an Internet file. Check access to the Canary cache folder. Outlook has not been started.";
             else
@@ -137,6 +140,103 @@ namespace CanaryOutlook
         }
     }
 
+    // Use the installed package's file activation contract, never an arbitrary executable,
+    // a version-specific WindowsApps path, or the user's default .eml association.
+    public static class NewOutlook
+    {
+        public const string PackageFamily = "Microsoft.OutlookForWindows_8wekyb3d8bbwe";
+        public const string AppId = PackageFamily + "!Microsoft.OutlookforWindows";
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        static extern int GetPackagesByPackageFamily(string family, ref uint count, IntPtr names, ref uint length, IntPtr buffer);
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct FileActivation
+        {
+            public uint cbSize, fMask;
+            public IntPtr hwnd;
+            [MarshalAs(UnmanagedType.LPWStr)] public string lpVerb;
+            [MarshalAs(UnmanagedType.LPWStr)] public string lpFile;
+            [MarshalAs(UnmanagedType.LPWStr)] public string lpParameters;
+            [MarshalAs(UnmanagedType.LPWStr)] public string lpDirectory;
+            public int nShow;
+            public IntPtr hInstApp, lpIDList;
+            [MarshalAs(UnmanagedType.LPWStr)] public string lpClass;
+            public IntPtr hkeyClass;
+            public uint dwHotKey;
+            public IntPtr hIcon, hProcess;
+        }
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool ShellExecuteEx(ref FileActivation info);
+
+        static string RegisteredClass()
+        {
+            using (RegistryKey choices = Registry.ClassesRoot.OpenSubKey(@".eml\OpenWithProgids"))
+            {
+                if (choices == null) return null;
+                foreach (string name in choices.GetValueNames())
+                {
+                    if (!Regex.IsMatch(name, @"\AAppX[a-zA-Z0-9]+\z")) continue;
+                    using (RegistryKey app = Registry.ClassesRoot.OpenSubKey(name + @"\Application"))
+                        if (app != null && String.Equals(Convert.ToString(app.GetValue("AppUserModelID")), AppId, StringComparison.Ordinal)) return name;
+                }
+            }
+            return null;
+        }
+
+        public static bool IsInstalled()
+        {
+            uint count = 0, length = 0;
+            int result = GetPackagesByPackageFamily(PackageFamily, ref count, IntPtr.Zero, ref length, IntPtr.Zero);
+            if (result != 0 && result != 122) throw new Win32Exception(result);
+            return count > 0 && RegisteredClass() != null;
+        }
+
+        public static string EmailPath(string path)
+        {
+            // Only a local regular .eml, not a URL, UNC share, NTFS stream or device path.
+            if (String.IsNullOrEmpty(path) || !Regex.IsMatch(path, @"\A[A-Za-z]:\\") ||
+                path.Substring(2).IndexOf(':') >= 0 || path.IndexOf('"') >= 0 ||
+                path.IndexOf('\r') >= 0 || path.IndexOf('\n') >= 0 ||
+                !path.EndsWith(".eml", StringComparison.OrdinalIgnoreCase))
+                throw new HelperException("Invalid saved-email path.");
+            return Path.GetFullPath(path);
+        }
+
+        public static FileActivation Request(string progId, string appId, string path)
+        {
+            if (appId != AppId || progId == null || !Regex.IsMatch(progId, @"\AAppX[a-zA-Z0-9]+\z"))
+                throw new HelperException("New Outlook's email file registration is unavailable. Repair New Outlook or select Classic Outlook in helper setup.");
+            return new FileActivation {
+                cbSize = (uint)Marshal.SizeOf(typeof(FileActivation)),
+                // Explicit class + synchronous dispatch + our own error reporting. Security
+                // prompts and Internet-zone checks remain enabled. No command interpreter.
+                fMask = 0x00000001 | 0x00000100 | 0x00000400,
+                lpClass = progId, lpVerb = "open", lpFile = EmailPath(path), nShow = 1
+            };
+        }
+
+        public static void Open(string path)
+        {
+            path = EmailPath(path);
+            if (!File.Exists(path)) throw new HelperException("The saved email could not be found. Reopen it from Canary.");
+            if (!IsInstalled()) throw new HelperException("New Outlook with .eml support is not installed for this Windows account. Install it or select Classic Outlook in helper setup.");
+            FileActivation request = Request(RegisteredClass(), AppId, path);
+            if (!ShellExecuteEx(ref request)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+    }
+
+    public static class ClientChoice
+    {
+        public static string Parse(string value)
+        {
+            if (value == null) return "classic"; // Existing installations keep their behaviour.
+            value = value.Trim();
+            if (value != "classic" && value != "new") throw new HelperException("Invalid Outlook choice. Run the helper setup again.");
+            return value;
+        }
+    }
+
     public static class Program
     {
         static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Canary", "ClassicOutlook");
@@ -151,6 +251,7 @@ namespace CanaryOutlook
             try
             {
                 if (args.Length == 0) { Setup(); return 0; }
+                if (args.Length == 2 && args[0] == "--install-new") { Install(args[1], "new", ""); return 0; }
                 if (args.Length == 1 && args[0] == "--uninstall") { Uninstall(); return 0; }
                 if (args.Length != 1) throw new HelperException("Invalid opening request.");
                 Open(args[0]).GetAwaiter().GetResult();
@@ -178,48 +279,79 @@ namespace CanaryOutlook
             return "";
         }
 
+        static string ReadClient()
+        {
+            string file = Path.Combine(Root, "client.txt");
+            return ClientChoice.Parse(File.Exists(file) ? File.ReadAllText(file) : null);
+        }
+
+        static void Install(string origin, string client, string outlook)
+        {
+            string site = Handoff.Origin(origin.Trim());
+            client = ClientChoice.Parse(client);
+            string app = "";
+            if (client == "new")
+            {
+                if (!NewOutlook.IsInstalled()) throw new HelperException("New Outlook is not installed for this Windows account.");
+            }
+            else
+            {
+                app = Path.GetFullPath(outlook.Trim().Trim('"'));
+                Handoff.LaunchInfo(app, Path.Combine(Root, "message.eml"));
+                if (!File.Exists(app)) throw new HelperException("Select the installed classic OUTLOOK.EXE.");
+            }
+            using (RegistryKey existing = Registry.CurrentUser.OpenSubKey(Protocol + @"\shell\open\command"))
+            {
+                string command = existing == null ? "" : Convert.ToString(existing.GetValue(""));
+                if (command != "" && command != "\"" + Exe + "\" \"%1\"")
+                    throw new HelperException("Another application owns canary-outlook links. Remove its registration before installing this helper.");
+            }
+            Directory.CreateDirectory(Root);
+            string current = Application.ExecutablePath;
+            if (!String.Equals(current, Exe, StringComparison.OrdinalIgnoreCase)) File.Copy(current, Exe, true);
+            File.WriteAllText(Path.Combine(Root, "origin.txt"), site);
+            // Retain the previous Classic executable when switching to New Outlook.
+            if (client == "classic") File.WriteAllText(Path.Combine(Root, "outlook.txt"), app);
+            File.WriteAllText(Path.Combine(Root, "client.txt"), client);
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(Protocol))
+            {
+                key.SetValue("", "URL:Canary Outlook opener");
+                key.SetValue("URL Protocol", "");
+                using (RegistryKey command = key.CreateSubKey(@"shell\open\command")) command.SetValue("", "\"" + Exe + "\" \"%1\"");
+            }
+        }
+
         static void Setup()
         {
-            using (Form form = new Form { Text = "Canary — Classic Outlook setup", Width = 590, Height = 290, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, StartPosition = FormStartPosition.CenterScreen })
+            using (Form form = new Form { Text = "Canary — Outlook setup", Width = 590, Height = 365, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, StartPosition = FormStartPosition.CenterScreen })
             {
-                Label help = new Label { Left = 20, Top = 15, Width = 540, Height = 50, Text = "Open saved Canary emails directly in classic Outlook. This installs a helper for your Windows account and registers canary-outlook links." };
+                Label help = new Label { Left = 20, Top = 15, Width = 540, Height = 50, Text = "Open saved Canary emails in Classic or New Outlook. Install once for this Windows account. Your default email application is not changed." };
                 Label label = new Label { Left = 20, Top = 75, Width = 300, Text = "Canary site address (HTTPS)" };
                 TextBox origin = new TextBox { Left = 20, Top = 100, Width = 530 };
-                Label ol = new Label { Left = 20, Top = 140, Width = 300, Text = "Classic Outlook executable" };
-                TextBox outlook = new TextBox { Left = 20, Top = 165, Width = 530, Text = FindOutlook() };
+                Label choiceLabel = new Label { Left = 20, Top = 140, Width = 300, Text = "Open saved emails with" };
+                ComboBox choice = new ComboBox { Left = 20, Top = 165, Width = 530, DropDownStyle = ComboBoxStyle.DropDownList };
+                choice.Items.AddRange(new object[] { "Classic Outlook", "New Outlook" });
+                choice.SelectedIndex = ReadClient() == "new" ? 1 : 0;
+                Label ol = new Label { Left = 20, Top = 205, Width = 300, Text = "Classic Outlook executable" };
+                TextBox outlook = new TextBox { Left = 20, Top = 230, Width = 530, Text = FindOutlook() };
+                string savedOutlook = Path.Combine(Root, "outlook.txt");
+                if (File.Exists(savedOutlook)) outlook.Text = File.ReadAllText(savedOutlook);
+                EventHandler updateChoice = delegate { ol.Visible = outlook.Visible = choice.SelectedIndex == 0; };
+                choice.SelectedIndexChanged += updateChoice;
+                updateChoice(null, EventArgs.Empty);
                 if (File.Exists(Path.Combine(Root, "origin.txt"))) origin.Text = File.ReadAllText(Path.Combine(Root, "origin.txt"));
-                Button install = new Button { Left = 430, Top = 205, Width = 120, Text = "Install helper" };
+                Button install = new Button { Left = 430, Top = 280, Width = 120, Text = "Install helper" };
                 install.Click += delegate
                 {
                     try
                     {
-                        string site = Handoff.Origin(origin.Text.Trim());
-                        string app = Path.GetFullPath(outlook.Text.Trim().Trim('"'));
-                        Handoff.LaunchInfo(app, Path.Combine(Root, "message.eml"));
-                        if (!File.Exists(app)) throw new HelperException("Select the installed classic OUTLOOK.EXE.");
-                        using (RegistryKey existing = Registry.CurrentUser.OpenSubKey(Protocol + @"\shell\open\command"))
-                        {
-                            string command = existing == null ? "" : Convert.ToString(existing.GetValue(""));
-                            if (command != "" && command != "\"" + Exe + "\" \"%1\"")
-                                throw new HelperException("Another application owns canary-outlook links. Remove its registration before installing this helper.");
-                        }
-                        Directory.CreateDirectory(Root);
-                        string current = Application.ExecutablePath;
-                        if (!String.Equals(current, Exe, StringComparison.OrdinalIgnoreCase)) File.Copy(current, Exe, true);
-                        File.WriteAllText(Path.Combine(Root, "origin.txt"), site);
-                        File.WriteAllText(Path.Combine(Root, "outlook.txt"), app);
-                        using (RegistryKey key = Registry.CurrentUser.CreateSubKey(Protocol))
-                        {
-                            key.SetValue("", "URL:Canary Outlook opener");
-                            key.SetValue("URL Protocol", "");
-                            using (RegistryKey command = key.CreateSubKey(@"shell\open\command")) command.SetValue("", "\"" + Exe + "\" \"%1\"");
-                        }
+                        Install(origin.Text, choice.SelectedIndex == 1 ? "new" : "classic", outlook.Text);
                         MessageBox.Show("Installed. Return to Canary and choose Open in Outlook. Allow the browser to open the helper when prompted.", "Canary");
                         form.Close();
                     }
                     catch (Exception e) { MessageBox.Show(Failure.Describe("setup", e), "Canary setup"); }
                 };
-                form.Controls.AddRange(new Control[] { help, label, origin, ol, outlook, install });
+                form.Controls.AddRange(new Control[] { help, label, origin, choiceLabel, choice, ol, outlook, install });
                 Application.Run(form);
             }
         }
@@ -233,7 +365,7 @@ namespace CanaryOutlook
                     throw new HelperException("The protocol is now owned by another application; it has not been removed.");
             }
             Registry.CurrentUser.DeleteSubKeyTree(Protocol, false);
-            foreach (string name in new[] { "origin.txt", "outlook.txt" }) File.Delete(Path.Combine(Root, name));
+            foreach (string name in new[] { "origin.txt", "outlook.txt", "client.txt" }) File.Delete(Path.Combine(Root, name));
             string cache = Path.Combine(Root, "Cache");
             if (Directory.Exists(cache)) foreach (string file in Directory.GetFiles(cache, "*.eml")) { try { File.Delete(file); } catch (IOException) { } }
             MessageBox.Show("Unregistered. You may now delete the ClassicOutlook folder in your local Canary application data.", "Canary");
@@ -243,8 +375,10 @@ namespace CanaryOutlook
         {
             if (!File.Exists(Path.Combine(Root, "origin.txt"))) throw new HelperException("Run CanaryOutlook.exe first to set up this Windows computer.");
             Uri url = Handoff.DownloadUri(argument, File.ReadAllText(Path.Combine(Root, "origin.txt")));
-            string outlook = File.ReadAllText(Path.Combine(Root, "outlook.txt")).Trim();
-            if (!File.Exists(outlook)) throw new HelperException("Classic Outlook was not found. Run the helper setup again.");
+            string client = ReadClient();
+            string outlook = client == "classic" ? File.ReadAllText(Path.Combine(Root, "outlook.txt")).Trim() : "";
+            if (client == "new" && !NewOutlook.IsInstalled()) throw new HelperException("New Outlook is not installed. Run the helper setup again.");
+            if (client == "classic" && !File.Exists(outlook)) throw new HelperException("Classic Outlook was not found. Run the helper setup again.");
             string cache = Path.Combine(Root, "Cache");
             Directory.CreateDirectory(cache);
             foreach (string old in Directory.GetFiles(cache, "*.eml"))
@@ -255,14 +389,23 @@ namespace CanaryOutlook
             using (HttpClientHandler handler = new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseDefaultCredentials = false })
             using (HttpClient http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(120) })
             {
-                http.DefaultRequestHeaders.UserAgent.ParseAdd("Canary-Classic-Outlook/1.0");
+                http.DefaultRequestHeaders.UserAgent.ParseAdd("Canary-Outlook-Helper/1.1");
                 await Handoff.Download(http, url, file).ConfigureAwait(false);
             }
             // Retain Internet-zone handling instead of treating server content as a local trusted document.
             stage = "email protection";
             Handoff.MarkInternetFile(file);
             stage = "Outlook launch";
-            Process.Start(Handoff.LaunchInfo(outlook, file));
+            if (client == "classic") Process.Start(Handoff.LaunchInfo(outlook, file));
+            else
+            {
+                Exception failure = null;
+                Thread launch = new Thread(delegate() { try { NewOutlook.Open(file); } catch (Exception error) { failure = error; } });
+                launch.SetApartmentState(ApartmentState.STA);
+                launch.Start();
+                launch.Join();
+                if (failure != null) throw failure;
+            }
         }
     }
 }

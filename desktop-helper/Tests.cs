@@ -88,6 +88,41 @@ public static class Tests
         bool blocked = false;
         try { Handoff.LaunchInfo(@"C:\Windows\System32\cmd.exe", @"C:\mail.eml"); } catch (HelperException) { blocked = true; }
         Check(blocked, "Reject alternate executable");
+        Check(ClientChoice.Parse(null) == "classic", "Existing installation defaults to Classic");
+        Check(ClientChoice.Parse("new\r\n") == "new", "New Outlook selection survives settings newline");
+        Check(ClientChoice.Parse("classic") == "classic", "Explicit Classic remains supported");
+        foreach (string choice in new[] { "", "outlook", "NEW", "new --argument" })
+        {
+            bool rejected = false;
+            try { ClientChoice.Parse(choice); } catch (HelperException) { rejected = true; }
+            Check(rejected, "Reject invalid client selection instead of silently changing apps");
+        }
+        Check(NewOutlook.EmailPath(@"C:\Users\Test User\Cache\café & quote.eml") == @"C:\Users\Test User\Cache\café & quote.eml", "New Outlook handles spaces and Unicode without command-line parsing");
+        foreach (string path in new[] { null, "", "mail.eml", @"C:mail.eml", @"\\server\share\mail.eml", @"\\?\C:\mail.eml", @"C:\mail.eml:evil.eml", @"C:\mail.exe", @"https://example.test/mail.eml", "C:\\mail\".eml", "C:\\mail\n.eml" })
+        {
+            bool rejected = false;
+            try { NewOutlook.EmailPath(path); } catch (HelperException) { rejected = true; }
+            Check(rejected, "Reject unsupported New Outlook file paths");
+        }
+        var newRequest = NewOutlook.Request("AppXabc123", NewOutlook.AppId, @"C:\Users\Test User\Cache\test.eml");
+        Check(newRequest.lpClass == "AppXabc123" && (newRequest.fMask & 1) != 0, "Explicit New Outlook association, never the default client");
+        Check(newRequest.lpVerb == "open" && newRequest.lpParameters == null, "Fixed file-open verb with no command arguments");
+        Check((newRequest.fMask & 0x00800000) == 0, "Never disable Windows Internet-zone checks");
+        foreach (string appId in new[] { null, "", "Other.App!Mail" })
+        {
+            bool rejected = false;
+            try { NewOutlook.Request("AppXabc123", appId, @"C:\test.eml"); } catch (HelperException) { rejected = true; }
+            Check(rejected, "Reject another application's registration");
+        }
+        foreach (string cls in new[] { null, "", "Outlook.File.eml", "AppXabc\\shell", "AppXabc --anything" })
+        {
+            bool rejected = false;
+            try { NewOutlook.Request(cls, NewOutlook.AppId, @"C:\test.eml"); } catch (HelperException) { rejected = true; }
+            Check(rejected, "Reject unsupported application class");
+        }
+        bool missingRejected = false;
+        try { NewOutlook.Open(System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".eml")); } catch (HelperException) { missingRejected = true; }
+        Check(missingRejected, "Missing file is rejected before any application activation");
         var sensitive = new HttpRequestException("secret URL token and email body", new WebException("secret token", WebExceptionStatus.SecureChannelFailure));
         string diagnostic = Failure.Describe("download", sensitive);
         Check(diagnostic.Contains("download") && diagnostic.Contains("SecureChannelFailure") && !diagnostic.Contains("secret"), "Network diagnostic is actionable and does not disclose exception messages");
@@ -98,7 +133,7 @@ public static class Tests
         Check(Failure.Describe("setup", new IOException("secret path")).Contains("cache") && !Failure.Describe("setup", new IOException("secret path")).Contains("secret"), "Local file diagnostic does not disclose paths");
         Check(Failure.Describe("download", new HelperException("Known safe explanation")) == "Known safe explanation", "Retain deliberate safe user-facing errors");
         DownloadChecks().GetAwaiter().GetResult();
-        Console.WriteLine(count + " classic Outlook helper checks passed. Outlook itself is not installed on the test runner.");
+        Console.WriteLine(count + " Outlook helper checks passed. Application activation is a separate Windows acceptance test.");
         return 0;
     }
 }
